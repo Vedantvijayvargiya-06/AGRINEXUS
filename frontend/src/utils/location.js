@@ -27,6 +27,62 @@ function getFriendlyGeoError(err, lang = 'en') {
     : 'Unable to fetch location. Please enter it manually.';
 }
 
+async function fetchOpenMeteoDirect(lat, lng) {
+  try {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 5000);
+    try {
+      const url = new URL('https://api.open-meteo.com/v1/forecast');
+      url.searchParams.set('latitude', String(lat));
+      url.searchParams.set('longitude', String(lng));
+      url.searchParams.set('current', 'temperature_2m');
+      const res = await fetch(url.toString(), { signal: controller.signal });
+      if (!res.ok) return null;
+      const data = await res.json().catch(() => null);
+      const raw = data?.current?.temperature_2m;
+      const parsed = Number(raw);
+      if (raw === null || raw === undefined || !Number.isFinite(parsed)) return null;
+      if (parsed < -20 || parsed > 65) return null;
+      return Math.round(parsed * 10) / 10;
+    } finally {
+      clearTimeout(timeoutId);
+    }
+  } catch {
+    return null;
+  }
+}
+
+async function fetchGeocodeOpenMeteoDirect(name) {
+  try {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 5000);
+    try {
+      const url = new URL('https://geocoding-api.open-meteo.com/v1/search');
+      url.searchParams.set('name', name);
+      url.searchParams.set('count', '1');
+      url.searchParams.set('language', 'en');
+      url.searchParams.set('format', 'json');
+      const res = await fetch(url.toString(), { signal: controller.signal });
+      if (!res.ok) return null;
+      const data = await res.json().catch(() => null);
+      const first = Array.isArray(data?.results) ? data.results[0] : null;
+      const lat = Number(first?.latitude);
+      const lng = Number(first?.longitude);
+      if (!first || !Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+      return {
+        locality: String(first.name || name).trim(),
+        label: [first.name, first.admin1].filter(Boolean).join(', ') || name,
+        lat,
+        lng
+      };
+    } finally {
+      clearTimeout(timeoutId);
+    }
+  } catch {
+    return null;
+  }
+}
+
 export async function fetchCurrentLocation({ lang = 'en', timeoutMs = 10000 } = {}) {
   if (!isGeolocationSupported()) {
     throw new Error(
@@ -51,6 +107,19 @@ export async function fetchCurrentLocation({ lang = 'en', timeoutMs = 10000 } = 
   const latFixed = lat.toFixed(4);
   const lngFixed = lng.toFixed(4);
 
+  let result = {
+    locality: `${latFixed}, ${lngFixed}`,
+    label: `GPS (${latFixed}, ${lngFixed})`,
+    location: `GPS (${latFixed}, ${lngFixed})`,
+    district: '',
+    state: '',
+    lat: Number(latFixed),
+    lng: Number(lngFixed),
+    source: 'coordinates_fallback',
+    temperature_c: null,
+    weather_source: null
+  };
+
   try {
     const res = await apiFetch(
       `/api/location/reverse?lat=${encodeURIComponent(lat)}&lng=${encodeURIComponent(lng)}`
@@ -58,7 +127,7 @@ export async function fetchCurrentLocation({ lang = 'en', timeoutMs = 10000 } = 
     if (res.ok) {
       const data = await res.json();
       if (data && data.locality) {
-        return {
+        result = {
           locality: data.locality,
           label: data.label || data.locality,
           location: data.location || `${data.locality} Farm Gate`,
@@ -76,21 +145,19 @@ export async function fetchCurrentLocation({ lang = 'en', timeoutMs = 10000 } = 
       }
     }
   } catch {
-    // Offline or reverse-geocoding unavailable — fall back cleanly to GPS coordinates
+    // Offline or reverse-geocoding unavailable — keep GPS coordinates fallback
   }
 
-  return {
-    locality: `${latFixed}, ${lngFixed}`,
-    label: `GPS (${latFixed}, ${lngFixed})`,
-    location: `GPS (${latFixed}, ${lngFixed})`,
-    district: '',
-    state: '',
-    lat: Number(latFixed),
-    lng: Number(lngFixed),
-    source: 'coordinates_fallback',
-    temperature_c: null,
-    weather_source: null
-  };
+  // Fallback directly from the user's browser IP if server cloud IP was rate-limited by Open-Meteo
+  if (result.temperature_c === null) {
+    const directTemp = await fetchOpenMeteoDirect(lat, lng);
+    if (directTemp !== null) {
+      result.temperature_c = directTemp;
+      result.weather_source = 'open_meteo_browser';
+    }
+  }
+
+  return result;
 }
 
 export async function fetchTemperatureForLocality(locality, { lang = 'en' } = {}) {
@@ -102,28 +169,67 @@ export async function fetchTemperatureForLocality(locality, { lang = 'en' } = {}
         : 'Enter a locality name (at least 2 characters) first.'
     );
   }
-  const res = await apiFetch(`/api/location/weather?locality=${encodeURIComponent(query)}`);
-  if (!res.ok) {
-    const errData = await res.json().catch(() => ({}));
-    throw new Error(
-      errData.detail ||
-        (lang === 'hi'
-          ? 'उस क्षेत्र का लाइव तापमान नहीं मिल सका।'
-          : 'Could not fetch live temperature for this location.')
-    );
+
+  const searchName = query.split(',')[0].trim();
+  let resolved = null;
+
+  try {
+    const res = await apiFetch(`/api/location/weather?locality=${encodeURIComponent(query)}`);
+    if (res.ok) {
+      const data = await res.json();
+      if (data && typeof data === 'object') {
+        resolved = {
+          locality: data.locality || searchName,
+          label: data.label || query,
+          lat: typeof data.lat === 'number' && Number.isFinite(data.lat) ? data.lat : null,
+          lng: typeof data.lng === 'number' && Number.isFinite(data.lng) ? data.lng : null,
+          temperature_c:
+            typeof data.temperature_c === 'number' && Number.isFinite(data.temperature_c)
+              ? data.temperature_c
+              : null,
+          weather_source: data.weather_source || null
+        };
+      }
+    }
+  } catch {
+    // Fall through to direct browser lookup
   }
-  const data = await res.json();
-  if (typeof data?.temperature_c !== 'number' || !Number.isFinite(data.temperature_c)) {
-    throw new Error(
-      lang === 'hi'
-        ? 'इस लोकेशन का लाइव तापमान अभी उपलब्ध नहीं है। मैनुअल चुनें।'
-        : 'Live temperature is unavailable for this area right now. Switch to Manual.'
-    );
+
+  if (resolved && resolved.temperature_c !== null) {
+    return resolved;
   }
-  return {
-    locality: data.locality || query,
-    label: data.label || query,
-    temperature_c: data.temperature_c,
-    weather_source: data.weather_source || 'open_meteo'
-  };
+
+  // Browser-direct Open-Meteo fallback avoids Render shared-IP rate limiting
+  let lat = resolved?.lat ?? null;
+  let lng = resolved?.lng ?? null;
+  let finalLocality = resolved?.locality || searchName;
+  let finalLabel = resolved?.label || query;
+
+  if (lat === null || lng === null) {
+    const geo = await fetchGeocodeOpenMeteoDirect(searchName);
+    if (geo) {
+      lat = geo.lat;
+      lng = geo.lng;
+      finalLocality = geo.locality;
+      finalLabel = geo.label;
+    }
+  }
+
+  if (lat !== null && lng !== null) {
+    const directTemp = await fetchOpenMeteoDirect(lat, lng);
+    if (directTemp !== null) {
+      return {
+        locality: finalLocality,
+        label: finalLabel,
+        temperature_c: directTemp,
+        weather_source: 'open_meteo_browser'
+      };
+    }
+  }
+
+  throw new Error(
+    lang === 'hi'
+      ? 'इस लोकेशन का लाइव तापमान अभी उपलब्ध नहीं है। मैनुअल चुनें।'
+      : 'Live temperature is unavailable for this area right now. Switch to Manual.'
+  );
 }

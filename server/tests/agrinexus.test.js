@@ -1105,7 +1105,8 @@ test('Location reverse geocoding validates coordinates, permits self geolocation
       const url = typeof input === 'string' ? input : input?.url || '';
       if (
         url.startsWith('https://nominatim.openstreetmap.org/reverse') ||
-        url.startsWith('https://api.open-meteo.com/v1/forecast')
+        url.startsWith('https://api.open-meteo.com/v1/forecast') ||
+        url.startsWith('https://wttr.in/')
       ) {
         throw new Error('Upstream offline');
       }
@@ -1151,6 +1152,39 @@ test('Location reverse geocoding validates coordinates, permits self geolocation
     assert.equal(wxData.label, 'Indore, Madhya Pradesh');
     assert.equal(wxData.temperature_c, 19.5);
     assert.equal(wxData.weather_source, 'open_meteo');
+
+    // 6. Falls back to wttr.in when Open-Meteo returns HTTP 429 (Render shared IP rate-limit)
+    globalThis.fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input?.url || '';
+      if (url.startsWith('https://geocoding-api.open-meteo.com/v1/search')) {
+        return new Response(
+          JSON.stringify({
+            results: [{ name: 'Bhopal', admin1: 'Madhya Pradesh', latitude: 23.2599, longitude: 77.4126 }]
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.startsWith('https://api.open-meteo.com/v1/forecast')) {
+        return new Response(JSON.stringify({ error: true, reason: 'Hourly limit exceeded' }), {
+          status: 429,
+          headers: { 'Content-Type': 'application/json' }
+        });
+      }
+      if (url.startsWith('https://wttr.in/')) {
+        return new Response(JSON.stringify({ current_condition: [{ temp_C: '21' }] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' }
+        });
+      }
+      return originalFetch(input, init);
+    };
+
+    const backupResp = await originalFetch(`${baseUrl}/api/location/weather?locality=Bhopal`);
+    assert.equal(backupResp.status, 200);
+    const backupData = await backupResp.json();
+    assert.equal(backupData.locality, 'Bhopal');
+    assert.equal(backupData.temperature_c, 21);
+    assert.equal(backupData.weather_source, 'wttr_in');
   } finally {
     globalThis.fetch = originalFetch;
     resetLocationCache();

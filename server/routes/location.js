@@ -24,7 +24,7 @@ function pruneCache() {
   }
 }
 
-export function formatReverseGeocodeResult(data, lat, lng, temperatureC = null) {
+export function formatReverseGeocodeResult(data, lat, lng, temperatureC = null, weatherSource = 'open_meteo') {
   const addr = data && typeof data.address === 'object' ? data.address : {};
   const primaryArea = String(
     addr.village ||
@@ -73,7 +73,7 @@ export function formatReverseGeocodeResult(data, lat, lng, temperatureC = null) 
     lng: Number(lngFixed),
     source: parts.length > 0 ? 'nominatim' : 'coordinates_fallback',
     temperature_c: hasValidTemp ? Math.round(temperatureC * 10) / 10 : null,
-    weather_source: hasValidTemp ? 'open_meteo' : null
+    weather_source: hasValidTemp ? (weatherSource || 'open_meteo') : null
   };
 }
 
@@ -114,7 +114,42 @@ async function fetchOpenMeteoTemperature(lat, lng, signal) {
   if (rawTemp === null || rawTemp === undefined || !Number.isFinite(parsed)) {
     return null;
   }
-  return parsed;
+  return { temperatureC: parsed, source: 'open_meteo' };
+}
+
+async function fetchWttrTemperature(lat, lng, signal) {
+  const url = `https://wttr.in/${encodeURIComponent(`${lat.toFixed(4)},${lng.toFixed(4)}`)}?format=j1`;
+  const upstream = await fetch(url, {
+    signal,
+    headers: {
+      Accept: 'application/json',
+      'User-Agent': 'AgriNexus-PostHarvest-Platform/1.0'
+    }
+  });
+  if (!upstream.ok) return null;
+  const data = await upstream.json().catch(() => null);
+  const rawTemp = data?.current_condition?.[0]?.temp_C;
+  const parsed = Number(rawTemp);
+  if (rawTemp === null || rawTemp === undefined || !Number.isFinite(parsed)) {
+    return null;
+  }
+  return { temperatureC: parsed, source: 'wttr_in' };
+}
+
+async function fetchLiveTemperature(lat, lng, signal) {
+  try {
+    const primary = await fetchOpenMeteoTemperature(lat, lng, signal);
+    if (primary) return primary;
+  } catch {
+    // Fall back to wttr.in when Open-Meteo times out or rate-limits cloud IP
+  }
+  try {
+    const backup = await fetchWttrTemperature(lat, lng, signal);
+    if (backup) return backup;
+  } catch {
+    // Return null honestly if both weather providers are unreachable
+  }
+  return { temperatureC: null, source: null };
 }
 
 async function fetchOpenMeteoGeocode(name, signal) {
@@ -180,21 +215,27 @@ router.get('/reverse', async (req, res, next) => {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 6000);
     let geoData = null;
-    let tempC = null;
+    let weatherResult = { temperatureC: null, source: null };
 
     try {
-      const [geoResult, tempResult] = await Promise.allSettled([
+      const [geoRes, tempRes] = await Promise.allSettled([
         fetchNominatim(lat, lng, controller.signal),
-        fetchOpenMeteoTemperature(lat, lng, controller.signal)
+        fetchLiveTemperature(lat, lng, controller.signal)
       ]);
-      if (geoResult.status === 'fulfilled') geoData = geoResult.value;
-      if (tempResult.status === 'fulfilled') tempC = tempResult.value;
+      if (geoRes.status === 'fulfilled') geoData = geoRes.value;
+      if (tempRes.status === 'fulfilled' && tempRes.value) weatherResult = tempRes.value;
     } finally {
       clearTimeout(timeoutId);
     }
 
-    const payload = formatReverseGeocodeResult(geoData, lat, lng, tempC);
-    if (payload.source === 'nominatim' || payload.weather_source === 'open_meteo') {
+    const payload = formatReverseGeocodeResult(
+      geoData,
+      lat,
+      lng,
+      weatherResult.temperatureC,
+      weatherResult.source
+    );
+    if (payload.weather_source !== null) {
       pruneCache();
       reverseCache.set(cacheKey, {
         value: payload,
@@ -228,12 +269,12 @@ router.get('/weather', async (req, res, next) => {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 6000);
     let place = null;
-    let tempC = null;
+    let weatherResult = { temperatureC: null, source: null };
 
     try {
       place = await fetchOpenMeteoGeocode(searchName, controller.signal);
       if (place) {
-        tempC = await fetchOpenMeteoTemperature(place.lat, place.lng, controller.signal);
+        weatherResult = await fetchLiveTemperature(place.lat, place.lng, controller.signal);
       }
     } catch {
       // Upstream failure falls through to honest null temperature response
@@ -242,7 +283,10 @@ router.get('/weather', async (req, res, next) => {
     }
 
     const hasValidTemp =
-      typeof tempC === 'number' && Number.isFinite(tempC) && tempC >= -20 && tempC <= 65;
+      typeof weatherResult.temperatureC === 'number' &&
+      Number.isFinite(weatherResult.temperatureC) &&
+      weatherResult.temperatureC >= -20 &&
+      weatherResult.temperatureC <= 65;
 
     const payload = {
       locality: place?.name || searchName,
@@ -251,8 +295,8 @@ router.get('/weather', async (req, res, next) => {
         : rawLocality,
       lat: place ? Number(place.lat.toFixed(4)) : null,
       lng: place ? Number(place.lng.toFixed(4)) : null,
-      temperature_c: hasValidTemp ? Math.round(tempC * 10) / 10 : null,
-      weather_source: hasValidTemp ? 'open_meteo' : null
+      temperature_c: hasValidTemp ? Math.round(weatherResult.temperatureC * 10) / 10 : null,
+      weather_source: hasValidTemp ? weatherResult.source : null
     };
 
     if (hasValidTemp) {
