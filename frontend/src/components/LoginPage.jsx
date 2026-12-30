@@ -18,9 +18,11 @@ import {
   UserPlus,
   User,
   MapPin,
+  LocateFixed,
   Settings
 } from 'lucide-react';
 import GoogleSignInButton from './GoogleSignInButton';
+import { fetchCurrentLocation } from '../utils/location';
 
 export default function LoginPage() {
   const {
@@ -55,6 +57,34 @@ export default function LoginPage() {
   const [signupLocality, setSignupLocality] = useState('Kolar, Karnataka');
   const [signupRole, setSignupRole] = useState('farmer');
   const [signupPassword, setSignupPassword] = useState('');
+  const [locatingSignup, setLocatingSignup] = useState(false);
+  const [signupLocationNote, setSignupLocationNote] = useState('');
+  const [signupLocationNoteType, setSignupLocationNoteType] = useState('success');
+
+  const handleDetectSignupLocation = async () => {
+    setLocatingSignup(true);
+    setSignupLocationNote('');
+    try {
+      const detected = await fetchCurrentLocation({ lang });
+      setSignupLocality(detected.label);
+      setSignupLocationNoteType('success');
+      setSignupLocationNote(
+        lang === 'hi'
+          ? `लोकेशन मिली: ${detected.label}`
+          : `Detected: ${detected.label}`
+      );
+    } catch (err) {
+      setSignupLocationNoteType('error');
+      setSignupLocationNote(
+        err?.message ||
+          (lang === 'hi'
+            ? 'लोकेशन नहीं मिल सकी।'
+            : 'Could not detect location.')
+      );
+    } finally {
+      setLocatingSignup(false);
+    }
+  };
 
   // First-Run Admin Claim State (only rendered when server reports unclaimed initial admin)
   const [adminNeedsSetup, setAdminNeedsSetup] = useState(false);
@@ -633,17 +663,44 @@ export default function LoginPage() {
                     </select>
                   </div>
                   <div>
-                    <label htmlFor="signup-locality" className="block text-xs font-bold text-slate-700 mb-1 flex items-center space-x-1">
-                      <MapPin className="w-3 h-3 text-slate-400" />
-                      <span>Locality</span>
-                    </label>
+                    <div className="flex items-center justify-between gap-1 mb-1">
+                      <label htmlFor="signup-locality" className="text-xs font-bold text-slate-700 flex items-center space-x-1 min-w-0">
+                        <MapPin className="w-3 h-3 text-slate-400 shrink-0" />
+                        <span className="truncate">Locality</span>
+                      </label>
+                      <button
+                        type="button"
+                        onClick={handleDetectSignupLocation}
+                        disabled={locatingSignup}
+                        className="inline-flex items-center space-x-1 px-1.5 py-0.5 rounded-md text-[10px] font-semibold bg-emerald-50 text-emerald-700 hover:bg-emerald-100 border border-emerald-200 disabled:opacity-60 shrink-0 transition-colors"
+                      >
+                        {locatingSignup ? (
+                          <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                        ) : (
+                          <LocateFixed className="w-2.5 h-2.5" />
+                        )}
+                        <span>{locatingSignup ? '...' : (lang === 'hi' ? 'लोकेशन' : 'Use GPS')}</span>
+                      </button>
+                    </div>
                     <input
                       id="signup-locality"
                       type="text"
                       value={signupLocality}
-                      onChange={(e) => setSignupLocality(e.target.value)}
+                      onChange={(e) => {
+                        setSignupLocality(e.target.value);
+                        if (signupLocationNote) setSignupLocationNote('');
+                      }}
                       className="w-full px-3 py-2 border border-slate-300 rounded-xl text-xs text-slate-900 focus:ring-2 focus:ring-emerald-500 focus:outline-none"
                     />
+                    {signupLocationNote && (
+                      <p
+                        className={`mt-1 text-[10px] leading-snug font-medium ${
+                          signupLocationNoteType === 'success' ? 'text-emerald-700' : 'text-amber-700'
+                        }`}
+                      >
+                        {signupLocationNote}
+                      </p>
+                    )}
                   </div>
                 </div>
 

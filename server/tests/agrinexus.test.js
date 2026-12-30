@@ -15,6 +15,7 @@ const { ReportingService } = await import('../services/reportingService.js');
 const { AgriNexusAssist } = await import('../services/agrinexusAssist.js');
 const { closeStore, getUserByEmail, getUserByPhone, updateUserApproval, updateUserAuthState, upsertOtpRecord, deleteOtpRecord } = await import('../store.js');
 const { resetRateLimits, generateOtp } = await import('../security.js');
+const { resetLocationCache } = await import('../routes/location.js');
 const {
   createOAuthState,
   consumeOAuthState,
@@ -1039,6 +1040,74 @@ test('Google OAuth 2.0 + PKCE: enforces CSRF state binding, exact Origin check, 
       else process.env[k] = v;
     }
     resetGoogleOAuthStores();
+    await stopServer(server);
+    cleanupDbFiles(dbPath);
+  }
+});
+
+test('Location reverse geocoding validates coordinates, permits self geolocation, and falls back honestly', async () => {
+  resetRateLimits();
+  resetLocationCache();
+  const dbPath = tempDbPath('agrinexus-location');
+  const { server, baseUrl } = await startServer(dbPath);
+  const originalFetch = globalThis.fetch;
+
+  try {
+    // 1. Permissions-Policy header allows same-origin geolocation
+    const healthResp = await originalFetch(`${baseUrl}/api/health`);
+    assert.equal(healthResp.status, 200);
+    const permPolicy = healthResp.headers.get('permissions-policy') || '';
+    assert.ok(permPolicy.includes('geolocation=(self)'), `Unexpected Permissions-Policy: ${permPolicy}`);
+
+    // 2. Rejects missing or out-of-range coordinates with 400
+    assert.equal((await originalFetch(`${baseUrl}/api/location/reverse`)).status, 400);
+    assert.equal((await originalFetch(`${baseUrl}/api/location/reverse?lat=999&lng=78`)).status, 400);
+    assert.equal((await originalFetch(`${baseUrl}/api/location/reverse?lat=13&lng=abc`)).status, 400);
+
+    // 3. Formats mocked Nominatim response cleanly
+    globalThis.fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input?.url || '';
+      if (url.startsWith('https://nominatim.openstreetmap.org/reverse')) {
+        return new Response(
+          JSON.stringify({
+            address: {
+              village: 'Malur',
+              state_district: 'Kolar',
+              state: 'Karnataka'
+            }
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return originalFetch(input, init);
+    };
+
+    const okResp = await originalFetch(`${baseUrl}/api/location/reverse?lat=13.0044&lng=77.9377`);
+    assert.equal(okResp.status, 200);
+    const okData = await okResp.json();
+    assert.equal(okData.locality, 'Malur');
+    assert.equal(okData.label, 'Malur, Kolar, Karnataka');
+    assert.equal(okData.location, 'Malur, Kolar Farm Gate');
+    assert.equal(okData.source, 'nominatim');
+
+    // 4. Falls back honestly to GPS coordinates when upstream fails (different rounded coords to bypass cache)
+    globalThis.fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input?.url || '';
+      if (url.startsWith('https://nominatim.openstreetmap.org/reverse')) {
+        throw new Error('Upstream offline');
+      }
+      return originalFetch(input, init);
+    };
+
+    const fbResp = await originalFetch(`${baseUrl}/api/location/reverse?lat=22.7196&lng=75.8577`);
+    assert.equal(fbResp.status, 200);
+    const fbData = await fbResp.json();
+    assert.equal(fbData.source, 'coordinates_fallback');
+    assert.equal(fbData.locality, '22.7196, 75.8577');
+    assert.equal(fbData.label, 'GPS (22.7196, 75.8577)');
+  } finally {
+    globalThis.fetch = originalFetch;
+    resetLocationCache();
     await stopServer(server);
     cleanupDbFiles(dbPath);
   }

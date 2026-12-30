@@ -1,9 +1,10 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { useLanguage } from '../context/LanguageContext';
 import { useAuth } from '../context/AuthContext';
 import { useOfflineSync } from '../context/OfflineSyncContext';
 import { apiFetch } from '../utils/api';
-import { X, Upload, Thermometer, Calendar, MapPin, Scale, Sparkles, CheckCircle2, AlertCircle, Loader2 } from 'lucide-react';
+import { fetchCurrentLocation, isGeolocationSupported } from '../utils/location';
+import { X, Upload, Thermometer, Calendar, MapPin, LocateFixed, Scale, Sparkles, CheckCircle2, AlertCircle, Loader2 } from 'lucide-react';
 
 const CROPS = [
   { id: 'Tomato', name: 'Tomato', name_hi: 'टमाटर', defaultTemp: 28, shelfLife: '6 Days', icon: '🍅' },
@@ -21,17 +22,72 @@ export default function AddBatchModal({ isOpen, onClose, onBatchAdded }) {
   const { currentUser, token } = useAuth();
   const { effectiveOnline, queueAction } = useOfflineSync();
 
+  const profileLocality = (currentUser?.locality || 'Kolar').split(',')[0].trim() || 'Kolar';
   const [crop, setCrop] = useState('Tomato');
   const [variety, setVariety] = useState('Arka Rakshak (Hybrid)');
   const [quantityKg, setQuantityKg] = useState(1000);
   const [ambientTemp, setAmbientTemp] = useState(28);
-  const [location, setLocation] = useState('Kolar Mandi Farm Gate');
-  const [locality, setLocality] = useState('Kolar');
+  const [location, setLocation] = useState(`${profileLocality} Farm Cluster`);
+  const [locality, setLocality] = useState(profileLocality);
   const [storageType, setStorageType] = useState('Ambient Farm Shed');
   const [photoPreview, setPhotoPreview] = useState(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [successMsg, setSuccessMsg] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
+  const [isLocating, setIsLocating] = useState(false);
+  const [locationNote, setLocationNote] = useState('');
+  const [locationNoteType, setLocationNoteType] = useState('info');
+  const autoLocatedRef = useRef(false);
+
+  const handleDetectLocation = async ({ silent = false } = {}) => {
+    if (!isGeolocationSupported()) {
+      if (!silent) {
+        setLocationNoteType('error');
+        setLocationNote(
+          lang === 'hi'
+            ? 'ब्राउज़र में लोकेशन सपोर्ट नहीं है। हाथ से दर्ज करें।'
+            : 'Location is not supported in this browser.'
+        );
+      }
+      return;
+    }
+    setIsLocating(true);
+    if (!silent) {
+      setLocationNote('');
+    }
+    try {
+      const detected = await fetchCurrentLocation({ lang });
+      setLocality(detected.locality);
+      setLocation(detected.location);
+      setLocationNoteType('success');
+      setLocationNote(
+        lang === 'hi'
+          ? `लोकेशन मिली: ${detected.label}`
+          : `Detected: ${detected.label}`
+      );
+    } catch (err) {
+      setLocationNoteType('error');
+      setLocationNote(
+        err?.message ||
+          (lang === 'hi'
+            ? 'लोकेशन नहीं मिल सकी। कृपया हाथ से दर्ज करें।'
+            : 'Could not detect location. Enter manually.')
+      );
+    } finally {
+      setIsLocating(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!isOpen) {
+      autoLocatedRef.current = false;
+      return;
+    }
+    if (!autoLocatedRef.current) {
+      autoLocatedRef.current = true;
+      handleDetectLocation({ silent: true });
+    }
+  }, [isOpen]);
 
   if (!isOpen) return null;
 
@@ -284,23 +340,55 @@ export default function AddBatchModal({ isOpen, onClose, onBatchAdded }) {
           {/* Location & Storage type */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1 flex items-center space-x-1">
-                <MapPin className="w-3.5 h-3.5 text-slate-500" />
-                <span>Locality / Cluster Zone</span>
-              </label>
-              <select
+              <div className="flex items-center justify-between gap-2 mb-1">
+                <label htmlFor="batch-locality" className="text-xs font-semibold text-slate-700 flex items-center space-x-1 min-w-0">
+                  <MapPin className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                  <span className="truncate">Locality / Cluster Zone</span>
+                </label>
+                <button
+                  type="button"
+                  onClick={() => handleDetectLocation({ silent: false })}
+                  disabled={isLocating}
+                  className="inline-flex items-center space-x-1 px-2 py-0.5 rounded-md text-[11px] font-semibold bg-emerald-50 text-emerald-700 hover:bg-emerald-100 border border-emerald-200 disabled:opacity-60 shrink-0 transition-colors"
+                >
+                  {isLocating ? (
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                  ) : (
+                    <LocateFixed className="w-3 h-3" />
+                  )}
+                  <span>{isLocating ? (lang === 'hi' ? 'खोज रहे...' : 'Locating...') : (lang === 'hi' ? 'मेरी लोकेशन' : 'Use GPS')}</span>
+                </button>
+              </div>
+              <input
+                id="batch-locality"
+                type="text"
+                list="agrinexus-locality-options"
+                required
                 value={locality}
                 onChange={(e) => {
-                  setLocality(e.target.value);
-                  setLocation(`${e.target.value} Farm Cluster`);
+                  const val = e.target.value;
+                  setLocality(val);
+                  setLocation(val.trim() ? `${val.trim()} Farm Cluster` : 'Farm Gate');
+                  if (locationNote) setLocationNote('');
                 }}
+                placeholder={lang === 'hi' ? 'गांव / शहर / जिला लिखें' : 'Auto-detected or type village/city'}
                 className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500"
-              >
+              />
+              <datalist id="agrinexus-locality-options">
                 <option value="Kolar">Kolar Hub (Karnataka)</option>
                 <option value="Malur">Malur Village (Kolar)</option>
                 <option value="Bangarapet">Bangarapet Zone</option>
                 <option value="Chintamani">Chintamani Belt</option>
-              </select>
+              </datalist>
+              {locationNote && (
+                <p
+                  className={`mt-1 text-[10px] leading-snug font-medium ${
+                    locationNoteType === 'success' ? 'text-emerald-700' : 'text-amber-700'
+                  }`}
+                >
+                  {locationNote}
+                </p>
+              )}
             </div>
 
             <div>

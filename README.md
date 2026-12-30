@@ -5,7 +5,8 @@
 </p>
 
 <p align="center">
-  <a href="https://agrinexus-ine4.onrender.com/">Live Backend & App</a> •
+  <a href="https://agrinexus-phi.vercel.app/">Live Website</a> •
+  <a href="https://agrinexus-ine4.onrender.com/api/health">Backend API Health</a> •
   <a href="https://github.com/Vedantvijayvargiya-06/AGRINEXUS">GitHub Repository</a>
 </p>
 
@@ -62,9 +63,14 @@ The platform combines $Q_{10}$ biological spoilage modelling, four-pathway econo
 - **Phone-Based OTP Login (Primary Demo Flow)**: The seeded demo accounts above are created without static default passwords (`password_hash: null` unless configured). Sign in using the **Kisan OTP** tab with a user's **10-digit phone number** (`POST /api/auth/request-otp` followed by `POST /api/auth/login-otp`).
 - **No Fixed OTP or Hardcoded Password**: AgriNexus generates a cryptographically random 6-digit OTP (`crypto.randomInt`) hashed with SHA-256 on each request. Never rely on a static OTP or published default password.
 - **Configuration-Dependent OTP Delivery & Verification**:
-  - When `DEMO_MODE=true` in a non-production environment (`NODE_ENV !== 'production'`), the server logs the generated OTP to stdout and includes it in the response `demo_note` so developers can sign in locally without an SMS provider.
-  - When `DEMO_MODE=false` (enforced in production), `demo_note` is always `null`; OTP delivery requires configuring an SMS gateway adapter (`SMS_PROVIDER_API_KEY` is currently not integrated in `server/security.js`), and unconfigured environments return an informational message directing users to email/password login or configuration.
+  - When `DEMO_OTP_DISPLAY_ENABLED=true` on a dedicated demo deployment, **only the 6 predefined demo numbers above** return a `demo_otp` field (`channel: "demo_inline"`) displayed directly above the OTP input on the login screen. Normal or arbitrary phone numbers **never** expose OTPs.
+  - When `DEMO_MODE=true` in a non-production environment (`NODE_ENV !== 'production'`), the server additionally includes `demo_note` for local testing.
+  - For non-demo numbers (or when `DEMO_OTP_DISPLAY_ENABLED=false`), OTP delivery requires configuring an SMS gateway adapter (`SMS_PROVIDER_API_KEY` is currently not integrated in `server/security.js`), and unconfigured environments return an informational error directing users to configure SMS or use email/password login.
   - All OTP requests enforce cooldown (`OTP_RESEND_COOLDOWN_SECONDS=60`), expiry (`OTP_EXPIRY_SECONDS=300`), max incorrect attempts (`OTP_MAX_ATTEMPTS=5`), account approval checks, and temporary account lockout after repeated failures.
+- **Google OAuth 2.0 + PKCE Sign-In (`GoogleSignInButton.jsx`, `server/services/googleOAuth.js`)**:
+  - Supports popup-based Google Sign-In via `GET /api/auth/google/status`, `GET /api/auth/google/url`, `GET /api/auth/google/callback`, and `POST /api/auth/google/session`.
+  - Uses PKCE (`S256`), a browser-bound `HttpOnly; Secure; SameSite=None` CSRF cookie (`oauth_state_nonce`), single-use server-side ticket handoff, and strict `APP_URL` `Origin` verification before issuing an AgriNexus HS256 Bearer JWT.
+  - New verified Google emails create least-privilege `farmer` accounts; existing email accounts preserve their assigned roles (`admin`, `fpo_admin`, `buyer`, `farmer`).
 - **Email & Password / First-Run System Admin Setup**:
   - **Public Sign Up (`POST /api/auth/signup`)** permits creating `farmer` or `buyer` accounts with email/phone and a user-chosen password (minimum 8 characters); `admin` and `fpo_admin` signup attempts are rejected (`403`).
   - **System Administrator (`superadmin@agrinexus.gov.in`)** uses `ADMIN_BOOTSTRAP_PASSWORD` if provided at initial database seed time, or can be claimed **once** on first run via the UI / `POST /api/auth/admin-setup` when `password_hash` is still unset.
@@ -152,6 +158,7 @@ AGRINEXUS/
 │   │   ├── batches.js             # Farmer batch CRUD, digital twin snapshot, outcome recording
 │   │   ├── clusters.js            # Freight cluster listing, candidate optimization, confirmation
 │   │   ├── decisions.js           # Batch decision breakdown & live What-If simulation
+│   │   ├── location.js            # Reverse geocoding proxy (Nominatim) with coordinate fallback
 │   │   ├── market.js              # Mandi feed retrieval & FPO/Admin price override + recalculation
 │   │   ├── notifications.js       # User notifications & read state updates
 │   │   └── reports.js             # FPO summary metrics & CSV report export
@@ -161,6 +168,7 @@ AGRINEXUS/
 │   │   ├── decayEngine.js         # Q10 temperature-adjusted shelf-life & quality decay model
 │   │   ├── decisionEngine.js      # 4-pathway net realization optimizer
 │   │   ├── diagnosticsService.js  # Secret redaction, readiness audit, isolated :memory: checks
+│   │   ├── googleOAuth.js         # Google OAuth 2.0 + PKCE state, ticket handoff, ID token claim check
 │   │   ├── marketService.js       # Baseline Demo Feed & best alternate market lookup
 │   │   └── reportingService.js    # FPO summary aggregation & RFC-escaped CSV formatter
 │   └── tests/
@@ -235,6 +243,10 @@ Key environment variables defined in `.env.example` and `server/config.js`:
 | `CORS_ALLOWED_ORIGINS` | `http://localhost:3000,http://127.0.0.1:3000` (comma-separated browser origins) |
 | `ADMIN_BOOTSTRAP_PASSWORD` | Optional initial password for `superadmin@agrinexus.gov.in`; leave blank to claim once via UI |
 | `DEMO_MODE` | `false` by default (set `true` locally only if you want `demo_note` OTP output & `/demo-switch`) |
+| `DEMO_OTP_DISPLAY_ENABLED` | `false` by default (set `true` **only** on demo deployments to show inline OTPs for the 6 predefined demo numbers) |
+| `APP_URL` | `http://localhost:3000` (set to `https://agrinexus-phi.vercel.app` on Render so Google OAuth callbacks match) |
+| `GOOGLE_CLIENT_ID` | Optional Google OAuth 2.0 Web Client ID (enables **Continue with Google**) |
+| `GOOGLE_CLIENT_SECRET` | Optional Google OAuth 2.0 Client Secret (strictly server-side) |
 | `OTP_EXPIRY_SECONDS` | `300` |
 | `OTP_MAX_ATTEMPTS` | `5` |
 | `OTP_RESEND_COOLDOWN_SECONDS` | `60` |
@@ -308,11 +320,11 @@ The E2E suite verifies farmer signup, memory-only JWT storage, harvest batch cre
    - `DEMO_MODE=false`
    - `DATABASE_PATH=/var/data/agrinexus.db`
    - `JWT_SECRET_KEY=<strong-random-secret-at-least-32-chars>`
-   - `APP_URL=https://<your-project>.vercel.app` *(used to build the Google OAuth callback URL)*
-   - `CORS_ALLOWED_ORIGINS=https://<your-project>.vercel.app,https://agrinexus-ine4.onrender.com`
+   - `APP_URL=https://agrinexus-phi.vercel.app` *(used to build the Google OAuth callback URL and verify `Origin`)*
+   - `CORS_ALLOWED_ORIGINS=https://agrinexus-phi.vercel.app,https://agrinexus-ine4.onrender.com`
    - `DEMO_OTP_DISPLAY_ENABLED=true` *(demo deployments only; keep `false` in production)*
-   - `GOOGLE_CLIENT_ID=<your-google-oauth-client-id>` *(optional, for Google Sign-In)*
-   - `GOOGLE_CLIENT_SECRET=<your-google-oauth-client-secret>` *(optional, server-side only)*
+   - `GOOGLE_CLIENT_ID=<your-google-oauth-client-id>` *(enables Google Sign-In)*
+   - `GOOGLE_CLIENT_SECRET=<your-google-oauth-client-secret>` *(server-side only)*
    - `ADMIN_BOOTSTRAP_PASSWORD=<strong-initial-admin-password>` *(optional; otherwise claim once on first boot)*
 
 ### Frontend Deployment — Vercel
@@ -322,7 +334,7 @@ Configured in `vercel.json`:
 3. **Install / Build Command**: `npm install --include=dev` and `npm run build`
 4. **Output Directory**: `frontend/dist`
 5. **API Proxy & SPA Routing**: `vercel.json` rewrites `/api/:path*` requests to `https://agrinexus-ine4.onrender.com/api/:path*` before falling back `/(.*)` to `/index.html`. If your backend URL changes, update `destination` in `vercel.json`, plus `APP_URL` and `CORS_ALLOWED_ORIGINS` on Render.
-6. **Google Sign-In Setup (After Vercel Assigns Your Domain)**: Add `https://<your-project>.vercel.app` to **Authorized JavaScript origins** and `https://<your-project>.vercel.app/api/auth/google/callback` to **Authorized redirect URIs** in Google Cloud Console.
+6. **Google Sign-In Setup (Google Cloud Console)**: Add `https://agrinexus-phi.vercel.app` to **Authorized JavaScript origins** and `https://agrinexus-phi.vercel.app/api/auth/google/callback` to **Authorized redirect URIs**.
 
 ---
 
@@ -341,8 +353,8 @@ Configured in `vercel.json`:
 
 | Resource | URL |
 |---|---|
-| **Backend Service (Render)** | https://agrinexus-ine4.onrender.com/ |
-| **Frontend Deployment (Vercel)** | Configured via `vercel.json` (set your `*.vercel.app` URL after deploying) |
+| **Live Frontend (Vercel)** | https://agrinexus-phi.vercel.app/ |
+| **Live Backend API (Render)** | https://agrinexus-ine4.onrender.com/ |
 | **GitHub Repository** | https://github.com/Vedantvijayvargiya-06/AGRINEXUS |
 
 ---

@@ -20,6 +20,7 @@ import assistRouter from './server/routes/assist.js';
 import reportsRouter from './server/routes/reports.js';
 import notificationsRouter from './server/routes/notifications.js';
 import adminRouter from './server/routes/admin.js';
+import locationRouter from './server/routes/location.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -33,7 +34,7 @@ export async function createApp({ dbPath = null, serveFrontend = true } = {}) {
   app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
-    res.setHeader('Permissions-Policy', 'camera=(), geolocation=()');
+    res.setHeader('Permissions-Policy', 'camera=(), geolocation=(self)');
     next();
   });
 
@@ -92,6 +93,7 @@ export async function createApp({ dbPath = null, serveFrontend = true } = {}) {
   app.use('/api/reports', reportsRouter);
   app.use('/api/notifications', notificationsRouter);
   app.use('/api/admin', adminRouter);
+  app.use('/api/location', locationRouter);
 
   // API 404 fallback
   app.use('/api', (req, res) => {
