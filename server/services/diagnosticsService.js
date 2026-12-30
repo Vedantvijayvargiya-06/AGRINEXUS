@@ -23,6 +23,7 @@ import { DecisionEngine } from './decisionEngine.js';
 import { ClusterOptimizer } from './clusterOptimizer.js';
 import { ReportingService } from './reportingService.js';
 import { AgriNexusAssist } from './agrinexusAssist.js';
+import { getGeminiConfiguration, validateGeminiModelName } from './geminiClient.js';
 
 function sanitizeText(raw) {
   if (!raw) return '';
@@ -88,7 +89,8 @@ export function classifyAndSanitizeError({
 
 export async function getIntegrationReadiness() {
   const dbStatus = await getDatabaseStatus();
-  const hasGemini = Boolean((process.env.GEMINI_API_KEY || '').trim());
+  const geminiCfg = getGeminiConfiguration();
+  const hasGemini = geminiCfg.configured;
   const hasDataGov = Boolean((process.env.DATA_GOV_API_KEY || '').trim());
   const hasSms = Boolean((process.env.SMS_PROVIDER_API_KEY || '').trim());
   const hasGoogleOAuth = Boolean(
@@ -108,10 +110,10 @@ export async function getIntegrationReadiness() {
     },
     {
       id: 'assist_engine',
-      name: 'AgriNexus Assist (Grounded Engine)',
+      name: `AgriNexus Assist (${geminiCfg.model})`,
       status: 'operational',
       configured: true,
-      detail: 'Built-in bilingual (EN/HI) deterministic context engine active'
+      detail: `Bilingual (EN/HI) domain guardrails & JSON schema validator active (Model: ${geminiCfg.model})`
     },
     {
       id: 'google_oauth',
@@ -142,12 +144,12 @@ export async function getIntegrationReadiness() {
     },
     {
       id: 'external_llm',
-      name: 'External LLM (Gemini API)',
+      name: `Gemini Interactions API (${geminiCfg.model})`,
       status: hasGemini ? 'configured' : 'not_configured',
       configured: hasGemini,
       detail: hasGemini
-        ? 'Gemini API key configured'
-        : 'Not configured — AgriNexus Assist uses grounded rule/context engine'
+        ? `Gemini API key configured for ${geminiCfg.model}`
+        : `Not configured — set GEMINI_API_KEY for ${geminiCfg.model}`
     },
     {
       id: 'weather_api',
@@ -437,7 +439,18 @@ export async function runDiagnosticSuite(scope = 'full') {
     );
 
     checks.push(
-      await executeTimedCheck('engine_assist', 'engines', 'AgriNexus Assist Bilingual & Out-of-Scope Guardrails', () => {
+      await executeTimedCheck('engine_assist', 'engines', 'AgriNexus Assist LLM Model Validation & Guardrails', () => {
+        const geminiCfg = getGeminiConfiguration();
+        const activeModel = validateGeminiModelName(geminiCfg.model);
+        let deprecatedRejected = false;
+        try {
+          validateGeminiModelName('gemini-1.5-flash');
+        } catch {
+          deprecatedRejected = true;
+        }
+        if (!deprecatedRejected) {
+          throw new Error('Deprecated model gemini-1.5-flash was not blocked by validator');
+        }
         const oos = AgriNexusAssist.answerQuery({
           query: 'Who won the cricket match yesterday?',
           userLang: 'en'
@@ -469,7 +482,7 @@ export async function runDiagnosticSuite(scope = 'full') {
         }
         return {
           status: 'pass',
-          detail: 'Out-of-scope escalation & Hindi batch-context grounding verified'
+          detail: `Model=${activeModel} validated; deprecated models blocked; Hindi & out-of-scope guardrails passed`
         };
       })
     );

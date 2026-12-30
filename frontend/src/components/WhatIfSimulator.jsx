@@ -7,11 +7,25 @@ const CROP_PRICE_DEFAULTS = {
   Tomato: { local: 26.5, alt: 42.0 },
   Onion: { local: 22.0, alt: 36.0 },
   Potato: { local: 18.0, alt: 28.0 },
+  Cauliflower: { local: 25.0, alt: 42.0 },
   Mango: { local: 55.0, alt: 90.0 },
   Apple: { local: 75.0, alt: 120.0 },
   Banana: { local: 24.0, alt: 40.0 },
-  Cauliflower: { local: 25.0, alt: 42.0 },
-  Guava: { local: 32.0, alt: 55.0 }
+  Guava: { local: 32.0, alt: 55.0 },
+  Wheat: { local: 24.5, alt: 28.5 },
+  Rice: { local: 32.0, alt: 42.0 },
+  Maize: { local: 21.0, alt: 26.5 },
+  Bajra: { local: 23.5, alt: 29.0 },
+  Chana: { local: 54.0, alt: 64.0 },
+  'Toor Dal': { local: 98.0, alt: 118.0 },
+  Moong: { local: 78.0, alt: 92.0 },
+  Masoor: { local: 62.0, alt: 74.0 },
+  Soybean: { local: 44.0, alt: 52.0 },
+  Mustard: { local: 56.0, alt: 66.0 },
+  Groundnut: { local: 64.0, alt: 76.0 },
+  Turmeric: { local: 135.0, alt: 165.0 },
+  Chilli: { local: 145.0, alt: 180.0 },
+  Coriander: { local: 82.0, alt: 105.0 }
 };
 
 export default function WhatIfSimulator({ initialBatch }) {
@@ -58,12 +72,36 @@ export default function WhatIfSimulator({ initialBatch }) {
     const localNum = parseFloat(localPrice);
     const altNum = parseFloat(alternatePrice);
 
-    if (!Number.isFinite(qtyNum) || qtyNum <= 0 || qtyNum > 1000000) {
+    if (!Number.isFinite(qtyNum) || qtyNum < 1 || qtyNum > 1000000) {
       setSimError('Lot quantity must be between 1 and 1,000,000 kg.');
       return;
     }
-    if (!Number.isFinite(qualNum) || qualNum < 1 || qualNum > 100) {
-      setSimError('Quality score must be between 1% and 100%.');
+    if (!Number.isFinite(qualNum) || qualNum < 0 || qualNum > 100) {
+      setSimError('Quality score must be between 0% and 100%.');
+      return;
+    }
+    if (!Number.isFinite(localNum) || localNum < 0 || localNum > 100000) {
+      setSimError('Local mandi price must be between ₹0 and ₹100,000/kg.');
+      return;
+    }
+    if (!Number.isFinite(altNum) || altNum < 0 || altNum > 100000) {
+      setSimError('Terminal hub price must be between ₹0 and ₹100,000/kg.');
+      return;
+    }
+    if (!Number.isFinite(tempNum) || tempNum < -20 || tempNum > 65) {
+      setSimError('Ambient temperature must be between -20°C and 65°C.');
+      return;
+    }
+    if (!Number.isFinite(delayNum) || delayNum < 0 || delayNum > 240) {
+      setSimError('Transport delay must be between 0 and 240 hours.');
+      return;
+    }
+    if (!Number.isInteger(daysNum) || daysNum < 1 || daysNum > 90) {
+      setSimError('Storage duration must be between 1 and 90 days.');
+      return;
+    }
+    if (!Number.isFinite(surgeNum) || surgeNum < -50 || surgeNum > 200) {
+      setSimError('Projected price surge must be between -50% and +200%.');
       return;
     }
 
@@ -216,8 +254,8 @@ export default function WhatIfSimulator({ initialBatch }) {
               </label>
               <input
                 type="number"
-                min="10"
-                max="100000"
+                min="1"
+                max="1000000"
                 value={quantityKg}
                 onChange={(e) => setQuantityKg(e.target.value)}
                 className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg text-xs font-bold text-slate-900"
@@ -230,7 +268,7 @@ export default function WhatIfSimulator({ initialBatch }) {
               <input
                 id="sim-quality"
                 type="number"
-                min="1"
+                min="0"
                 max="100"
                 value={currentQuality}
                 onChange={(e) => setCurrentQuality(e.target.value)}
@@ -248,7 +286,8 @@ export default function WhatIfSimulator({ initialBatch }) {
               <input
                 id="sim-local-price"
                 type="number"
-                min="1"
+                min="0"
+                max="100000"
                 step="0.5"
                 value={localPrice}
                 onChange={(e) => setLocalPrice(e.target.value)}
@@ -262,7 +301,8 @@ export default function WhatIfSimulator({ initialBatch }) {
               <input
                 id="sim-alt-price"
                 type="number"
-                min="1"
+                min="0"
+                max="100000"
                 step="0.5"
                 value={alternatePrice}
                 onChange={(e) => setAlternatePrice(e.target.value)}

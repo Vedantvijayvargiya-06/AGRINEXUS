@@ -21,6 +21,13 @@ import {
   classifyAndSanitizeError
 } from '../services/diagnosticsService.js';
 import { requireAuth, requireRole, checkRateLimit, HttpError } from '../security.js';
+import {
+  VALID_DIAGNOSTIC_SCOPES,
+  validatePositiveId,
+  validateEnumField,
+  validateCropConstantsPayload,
+  validateStringField
+} from '../validators.js';
 
 const router = Router();
 
@@ -48,48 +55,19 @@ router.get('/crop-constants', requireAuth, async (req, res, next) => {
 router.post('/crop-constants', requireRole('admin'), async (req, res, next) => {
   try {
     const payload = req.body || {};
-    const cropName = String(payload.crop || '').trim();
-    if (!cropName || cropName.length > 60) {
-      throw new HttpError(400, 'Valid crop name is required');
-    }
-
-    const existing = await getCropConstant(cropName);
-    const shelfLife = Number(payload.base_shelf_life_hours);
-    const freshPrice = Number(
-      payload.base_fresh_price_per_kg ?? existing?.base_fresh_price_per_kg ?? 25
-    );
-    const procRate = Number(payload.processing_rate_per_kg);
-    const procCost = Number(payload.processing_cost_per_kg ?? existing?.processing_cost_per_kg ?? 3.5);
-    const coldRate = Number(payload.cold_storage_rate_per_day_kg);
-    const q10 = Number(payload.q10_factor);
-
-    if (!Number.isFinite(shelfLife) || shelfLife <= 0 || shelfLife > 10000) {
-      throw new HttpError(400, 'Base shelf-life hours must be between 1 and 10,000');
-    }
-    if (!Number.isFinite(freshPrice) || freshPrice < 0 || !Number.isFinite(procRate) || procRate < 0) {
-      throw new HttpError(400, 'Crop prices and processing yield must be non-negative');
-    }
-    if (!Number.isFinite(procCost) || procCost < 0 || !Number.isFinite(coldRate) || coldRate < 0) {
-      throw new HttpError(400, 'Processing and cold storage rates must be non-negative');
-    }
-    if (!Number.isFinite(q10) || q10 < 1.0 || q10 > 5.0) {
-      throw new HttpError(400, 'Q10 factor must be between 1.0 and 5.0');
-    }
-
-    await upsertCropConstant({
-      crop: cropName,
-      name_hi: existing?.name_hi || String(payload.name_hi || cropName).trim(),
-      base_shelf_life_hours: shelfLife,
-      base_fresh_price_per_kg: freshPrice,
-      processing_rate_per_kg: procRate,
-      processing_cost_per_kg: procCost,
-      cold_storage_rate_per_day_kg: coldRate,
-      transport_base_per_kg_km: existing?.transport_base_per_kg_km ?? 0.035,
-      q10_factor: q10,
-      optimal_temp_c: existing?.optimal_temp_c ?? 12.0
+    const rawCrop = validateStringField(payload.crop, {
+      min: 2,
+      max: 60,
+      required: true,
+      label: 'Crop name'
     });
 
-    res.json({ message: `Crop constants for ${cropName} updated successfully.` });
+    const existing = await getCropConstant(rawCrop);
+    const validated = validateCropConstantsPayload({ ...payload, crop: rawCrop }, existing);
+
+    await upsertCropConstant(validated);
+
+    res.json({ message: `Crop constants for ${validated.crop} updated successfully.` });
   } catch (err) {
     next(err);
   }
@@ -98,10 +76,11 @@ router.post('/crop-constants', requireRole('admin'), async (req, res, next) => {
 router.post('/approve-user', requireRole('admin'), async (req, res, next) => {
   try {
     const { user_id, is_approved } = req.body || {};
-    const uid = Number(user_id);
-    if (!Number.isInteger(uid) || uid <= 0) {
-      throw new HttpError(400, 'Invalid user_id');
+    const uid = validatePositiveId(user_id, 'user_id');
+    if (typeof is_approved !== 'boolean') {
+      throw new HttpError(400, 'is_approved must be a boolean');
     }
+
     const user = await getUserById(uid);
     if (!user) throw new HttpError(404, 'User not found');
 
@@ -109,10 +88,9 @@ router.post('/approve-user', requireRole('admin'), async (req, res, next) => {
       throw new HttpError(400, 'Administrators cannot revoke their own approval');
     }
 
-    const nextApproved = Boolean(is_approved);
-    await updateUserApproval(uid, nextApproved);
+    await updateUserApproval(uid, is_approved);
     res.json({
-      message: `User ${user.name} approval status updated to ${nextApproved}.`
+      message: `User ${user.name} approval status updated to ${is_approved}.`
     });
   } catch (err) {
     next(err);
@@ -171,7 +149,11 @@ router.get('/diagnostics/overview', requireRole('admin'), async (req, res, next)
 
 router.post('/diagnostics/run', requireRole('admin'), async (req, res, next) => {
   try {
-    const scope = String(req.body?.scope || 'full').trim();
+    const scope = validateEnumField(req.body?.scope ?? 'full', VALID_DIAGNOSTIC_SCOPES, {
+      defaultValue: 'full',
+      label: 'diagnostic scope',
+      caseInsensitive: true
+    });
     const runResult = await runDiagnosticSuite(scope);
     const saved = await insertDiagnosticRun({
       ...runResult,
@@ -185,10 +167,7 @@ router.post('/diagnostics/run', requireRole('admin'), async (req, res, next) => 
 
 router.put('/diagnostics/errors/:id/resolve', requireRole('admin'), async (req, res, next) => {
   try {
-    const id = Number(req.params.id);
-    if (!Number.isInteger(id) || id <= 0) {
-      throw new HttpError(400, 'Invalid error log ID');
-    }
+    const id = validatePositiveId(req.params.id, 'error log ID');
     const updated = await resolveErrorLog(id);
     if (!updated) {
       throw new HttpError(404, 'Error log entry not found');
@@ -213,16 +192,18 @@ router.post('/diagnostics/client-error', requireAuth, async (req, res, next) => 
   try {
     checkRateLimit(`client_err:${req.currentUser.id}`, 20, 60);
     const body = req.body || {};
-    const message = String(body.message || '').trim();
-    if (!message) {
-      throw new HttpError(400, 'Error message is required');
-    }
+    const message = validateStringField(body.message, {
+      min: 1,
+      max: 1000,
+      required: true,
+      label: 'Error message'
+    });
     const sanitized = classifyAndSanitizeError({
       err: { message },
       req: { method: body.method || 'UI', originalUrl: body.endpoint || '/frontend' },
       statusCode: Number(body.status_code) || 500,
       source: 'frontend',
-      module: String(body.module || 'react-ui')
+      module: String(body.module || 'react-ui').slice(0, 80)
     });
     const entry = await insertErrorLog(sanitized);
     res.status(201).json({ recorded: true, id: entry.id });

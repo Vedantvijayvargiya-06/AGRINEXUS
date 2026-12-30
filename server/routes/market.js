@@ -20,27 +20,41 @@ import {
   resolveMandiDistance
 } from '../services/marketService.js';
 import { requireAuth, requireRole, checkRateLimit, HttpError } from '../security.js';
+import {
+  validatePositiveId,
+  validateFiniteNumber,
+  validateStringField,
+  validateCoordinatesPair,
+  validateEnumField
+} from '../validators.js';
 
 const router = Router();
+const VALID_MARKET_CATEGORIES = new Set(['all', ...HARVEST_CATEGORIES]);
 
 router.get('/prices', requireAuth, async (req, res, next) => {
   try {
-    const crop = req.query.crop || null;
-    const categoryFilter =
-      typeof req.query.category === 'string' && req.query.category.trim().toLowerCase() !== 'all'
-        ? req.query.category.trim().toLowerCase()
-        : null;
+    const crop = validateStringField(req.query.crop, {
+      min: 1,
+      max: 60,
+      required: false,
+      defaultValue: null,
+      label: 'crop'
+    });
+    const rawCat =
+      req.query.category !== undefined && req.query.category !== null && String(req.query.category).trim() !== ''
+        ? validateEnumField(req.query.category, VALID_MARKET_CATEGORIES, {
+            label: 'category',
+            caseInsensitive: true
+          })
+        : 'all';
+    const categoryFilter = rawCat.toLowerCase() !== 'all' ? rawCat.toLowerCase() : null;
     const liveOnly = req.query.live_only === 'true' || req.query.live_only === '1';
 
-    const hasCoords =
-      req.query.lat !== undefined &&
-      req.query.lng !== undefined &&
-      String(req.query.lat).trim() !== '' &&
-      String(req.query.lng).trim() !== '' &&
-      Number.isFinite(Number(req.query.lat)) &&
-      Number.isFinite(Number(req.query.lng));
-    const userLat = hasCoords ? Number(req.query.lat) : null;
-    const userLng = hasCoords ? Number(req.query.lng) : null;
+    const { hasCoords, lat: userLat, lng: userLng } = validateCoordinatesPair(
+      req.query.lat,
+      req.query.lng,
+      { required: false }
+    );
 
     let prices = await listMarketPrices(crop);
 
@@ -147,9 +161,25 @@ router.post('/sync-live', requireAuth, async (req, res, next) => {
       );
     }
 
-    const crop = typeof req.body?.crop === 'string' ? req.body.crop.trim().slice(0, 60) : '';
-    const state = typeof req.body?.state === 'string' ? req.body.state.trim().slice(0, 60) : '';
-    const limit = Number(req.body?.limit) || 100;
+    const crop = validateStringField(req.body?.crop, {
+      min: 1,
+      max: 60,
+      required: false,
+      defaultValue: '',
+      label: 'crop'
+    });
+    const state = validateStringField(req.body?.state, {
+      min: 1,
+      max: 60,
+      required: false,
+      defaultValue: '',
+      label: 'state'
+    });
+    const rawLimit = req.body?.limit;
+    const limit =
+      rawLimit !== undefined && rawLimit !== null && rawLimit !== ''
+        ? validateFiniteNumber(rawLimit, { min: 1, max: 200, integer: true, label: 'limit' })
+        : 100;
 
     let liveEntries;
     try {
@@ -185,18 +215,16 @@ router.post('/sync-live', requireAuth, async (req, res, next) => {
 router.post('/override-price', requireRole('admin', 'fpo_admin'), async (req, res, next) => {
   try {
     const { market_price_id, new_modal_price } = req.body || {};
-    const mpId = Number(market_price_id);
-    if (!Number.isInteger(mpId) || mpId <= 0) {
-      throw new HttpError(400, 'Invalid market_price_id');
-    }
+    const mpId = validatePositiveId(market_price_id, 'market_price_id');
 
     const mp = await getMarketPriceById(mpId);
     if (!mp) throw new HttpError(404, 'Market price entry not found');
 
-    const nextPrice = Number(new_modal_price);
-    if (!Number.isFinite(nextPrice) || nextPrice <= 0 || nextPrice > 100000) {
-      throw new HttpError(400, 'Modal price must be a positive number up to 100,000 ₹/kg');
-    }
+    const nextPrice = validateFiniteNumber(new_modal_price, {
+      min: 0.01,
+      max: 100000,
+      label: 'Modal price (₹/kg)'
+    });
 
     const oldPrice = mp.modal_price_per_kg;
     const diffPct = Math.round(((nextPrice - oldPrice) / Math.max(0.01, oldPrice)) * 100.0 * 10) / 10;

@@ -214,9 +214,9 @@ export default function AddBatchModal({ isOpen, onClose, onBatchAdded }) {
     setErrorMsg('');
     setSuccessMsg('');
 
-    // Frontend validation
+    // Frontend validation matching backend schema
     const qty = parseFloat(quantityKg);
-    if (!quantityKg || isNaN(qty) || qty <= 0) {
+    if (!quantityKg || Number.isNaN(qty) || qty <= 0) {
       setErrorMsg('Please enter a valid harvest quantity greater than 0 kg.');
       return;
     }
@@ -226,13 +226,25 @@ export default function AddBatchModal({ isOpen, onClose, onBatchAdded }) {
     }
 
     const temp = parseFloat(ambientTemp);
-    if (isNaN(temp) || temp < -20 || temp > 65) {
+    if (Number.isNaN(temp) || temp < -20 || temp > 65) {
       setErrorMsg('Ambient temperature must be between -20°C and 65°C.');
       return;
     }
 
-    if (!crop) {
-      setErrorMsg('Please select a valid crop type.');
+    if (!crop || !CROPS.some((c) => c.id === crop)) {
+      setErrorMsg('Please select a valid supported crop type.');
+      return;
+    }
+
+    const cleanLocality = String(locality || '').trim();
+    if (cleanLocality.length < 2 || cleanLocality.length > 100) {
+      setErrorMsg('Locality must be between 2 and 100 characters.');
+      return;
+    }
+
+    const cleanVariety = String(variety || '').trim();
+    if (cleanVariety && cleanVariety.length < 2) {
+      setErrorMsg('Produce variety must be at least 2 characters (or leave blank).');
       return;
     }
 
@@ -241,11 +253,11 @@ export default function AddBatchModal({ isOpen, onClose, onBatchAdded }) {
     const payload = {
       farmer_id: currentUser?.id,
       crop,
-      variety,
+      variety: cleanVariety || 'Standard Hybrid',
       quantity_kg: qty,
       ambient_temp_c: temp,
-      location,
-      locality,
+      location: String(location || '').trim() || `${cleanLocality} Farm Cluster`,
+      locality: cleanLocality,
       storage_type: storageType,
       photo_url: photoPreview || null,
       harvest_time: new Date().toISOString()
@@ -412,6 +424,7 @@ export default function AddBatchModal({ isOpen, onClose, onBatchAdded }) {
               <input
                 type="number"
                 min="1"
+                max="1000000"
                 step="any"
                 required
                 value={quantityKg}
@@ -427,8 +440,12 @@ export default function AddBatchModal({ isOpen, onClose, onBatchAdded }) {
               <label className="block text-xs font-semibold text-slate-700 mb-1">Produce Variety / Grade</label>
               <input
                 type="text"
+                maxLength={120}
                 value={variety}
-                onChange={(e) => setVariety(e.target.value)}
+                onChange={(e) => {
+                  setVariety(e.target.value);
+                  setErrorMsg('');
+                }}
                 className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500"
                 placeholder="e.g. Arka Rakshak, Sharbati Wheat, Kabuli Chana"
               />
@@ -574,12 +591,15 @@ export default function AddBatchModal({ isOpen, onClose, onBatchAdded }) {
                 type="text"
                 list="agrinexus-locality-options"
                 required
+                minLength={2}
+                maxLength={100}
                 value={locality}
                 onChange={(e) => {
                   const val = e.target.value;
                   setLocality(val);
                   setLocation(val.trim() ? `${val.trim()} Farm Cluster` : 'Farm Gate');
                   if (locationNote) setLocationNote('');
+                  setErrorMsg('');
                 }}
                 placeholder={lang === 'hi' ? 'गांव / शहर / जिला लिखें' : 'Auto-detected or type village/city'}
                 className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500"

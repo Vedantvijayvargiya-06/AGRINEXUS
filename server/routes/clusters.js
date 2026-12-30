@@ -11,13 +11,25 @@ import {
 } from '../store.js';
 import { ClusterOptimizer } from '../services/clusterOptimizer.js';
 import { requireAuth, requireRole, HttpError } from '../security.js';
+import {
+  VALID_CLUSTER_STATUSES,
+  validatePositiveId,
+  validateEnumField,
+  validateStringField
+} from '../validators.js';
 
 const router = Router();
 
 router.get('', requireAuth, async (req, res, next) => {
   try {
-    const status = req.query.status;
-    const clusters = await listClusters(status);
+    const statusParam =
+      req.query.status !== undefined && req.query.status !== null && String(req.query.status).trim() !== ''
+        ? validateEnumField(req.query.status, VALID_CLUSTER_STATUSES, {
+            label: 'cluster status',
+            caseInsensitive: true
+          })
+        : 'all';
+    const clusters = await listClusters(statusParam === 'all' ? undefined : statusParam);
 
     const results = await Promise.all(
       clusters.map(async (c) => {
@@ -160,11 +172,8 @@ router.post('/optimize-candidates', requireRole('fpo_admin', 'admin'), async (re
 
 router.post('/confirm', requireRole('fpo_admin', 'admin'), async (req, res, next) => {
   try {
-    const { cluster_id, destination_mandi = 'Azadpur Mandi, Delhi' } = req.body || {};
-    const clusterId = Number(cluster_id);
-    if (!Number.isInteger(clusterId) || clusterId <= 0) {
-      throw new HttpError(400, 'Invalid cluster ID');
-    }
+    const { cluster_id, destination_mandi } = req.body || {};
+    const clusterId = validatePositiveId(cluster_id, 'cluster ID');
     const cluster = await getClusterById(clusterId);
     if (!cluster) throw new HttpError(404, 'Cluster not found');
     if (cluster.status === 'confirmed') {
@@ -173,7 +182,12 @@ router.post('/confirm', requireRole('fpo_admin', 'admin'), async (req, res, next
 
     const now = new Date();
     const dispatchDate = new Date(now.getTime() + 14 * 3600000);
-    const targetMandi = String(destination_mandi || cluster.destination_mandi).trim().slice(0, 160);
+    const targetMandi = validateStringField(destination_mandi ?? cluster.destination_mandi, {
+      min: 2,
+      max: 160,
+      required: true,
+      label: 'destination_mandi'
+    });
 
     const batches = await listBatchesInCluster(cluster.id);
     const notifications = [];

@@ -116,8 +116,13 @@ export default function LoginPage() {
     setErrorMessage('');
     setSuccessMessage('');
 
-    if (!email.trim() || !password) {
-      setErrorMessage('Please enter both your registered email and password.');
+    const cleanEmail = email.trim().toLowerCase();
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      setErrorMessage('Please enter a valid registered email address.');
+      return;
+    }
+    if (!password) {
+      setErrorMessage('Please enter your password.');
       return;
     }
 
@@ -210,31 +215,49 @@ export default function LoginPage() {
     setErrorMessage('');
     setSuccessMessage('');
 
-    if (signupName.trim().length < 2) {
-      setErrorMessage('Please enter your full name (at least 2 characters).');
+    const cleanName = signupName.trim();
+    const cleanEmail = signupEmail.trim().toLowerCase();
+    const cleanPhone = signupPhone.trim();
+    const cleanLocality = signupLocality.trim();
+
+    if (cleanName.length < 2 || cleanName.length > 120) {
+      setErrorMessage('Please enter your full name (2 to 120 characters).');
       return;
     }
-    if (!signupEmail.trim() && !signupPhone.trim()) {
+    if (!cleanEmail && !cleanPhone) {
       setErrorMessage('Please provide an email address or 10-digit mobile number.');
       return;
     }
-    if (signupPhone.trim() && !/^\d{10}$/.test(signupPhone.trim())) {
+    if (cleanEmail && (cleanEmail.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail))) {
+      setErrorMessage('Please enter a valid email address.');
+      return;
+    }
+    if (cleanPhone && !/^\d{10}$/.test(cleanPhone)) {
       setErrorMessage('Mobile number must be exactly 10 digits.');
       return;
     }
-    if (signupPassword.length < 8) {
-      setErrorMessage('Password must be at least 8 characters long.');
+    if (cleanLocality && cleanLocality.length < 2) {
+      setErrorMessage('Locality must be at least 2 characters.');
+      return;
+    }
+    if (
+      signupPassword.length < 8 ||
+      signupPassword.length > 128 ||
+      !/[A-Za-z]/.test(signupPassword) ||
+      !/\d/.test(signupPassword)
+    ) {
+      setErrorMessage('Password must be 8–128 characters and include both a letter and a number.');
       return;
     }
 
     setLoading(true);
     try {
       await signup({
-        name: signupName.trim(),
-        email: signupEmail.trim() || null,
-        phone: signupPhone.trim() || null,
+        name: cleanName,
+        email: cleanEmail || null,
+        phone: cleanPhone || null,
         password: signupPassword,
-        locality: signupLocality.trim() || 'Kolar, Karnataka',
+        locality: cleanLocality || 'Kolar, Karnataka',
         role: signupRole
       });
       setSuccessMessage('Account created! Entering AgriNexus workspace...');
@@ -251,8 +274,13 @@ export default function LoginPage() {
     setErrorMessage('');
     setSuccessMessage('');
 
-    if (adminSetupPassword.length < 8) {
-      setErrorMessage('Administrator password must be at least 8 characters.');
+    if (
+      adminSetupPassword.length < 8 ||
+      adminSetupPassword.length > 128 ||
+      !/[A-Za-z]/.test(adminSetupPassword) ||
+      !/\d/.test(adminSetupPassword)
+    ) {
+      setErrorMessage('Administrator password must be 8–128 characters and include both a letter and a number.');
       return;
     }
 

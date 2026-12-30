@@ -109,12 +109,30 @@ export default function AdminConsoleView({ onOpenDiagnostics }) {
     setActionError('');
     setSaveMsg('');
 
+    const shelfLife = Number(selectedCrop.base_shelf_life_hours);
+    const q10 = Number(selectedCrop.q10_factor);
+    const procRate = Number(selectedCrop.processing_rate_per_kg);
+    const coldRate = Number(selectedCrop.cold_storage_rate_per_day_kg);
+
+    if (!Number.isFinite(shelfLife) || shelfLife < 1 || shelfLife > 10000) {
+      setActionError('Base shelf-life hours must be between 1 and 10,000.');
+      return;
+    }
+    if (!Number.isFinite(q10) || q10 < 1.0 || q10 > 5.0) {
+      setActionError('Q10 factor must be between 1.0 and 5.0.');
+      return;
+    }
+    if (!Number.isFinite(procRate) || procRate < 0 || !Number.isFinite(coldRate) || coldRate < 0) {
+      setActionError('Processing yield and cold storage rate must be non-negative.');
+      return;
+    }
+
     const payload = {
       ...selectedCrop,
-      base_shelf_life_hours: Number(selectedCrop.base_shelf_life_hours),
-      q10_factor: Number(selectedCrop.q10_factor),
-      processing_rate_per_kg: Number(selectedCrop.processing_rate_per_kg),
-      cold_storage_rate_per_day_kg: Number(selectedCrop.cold_storage_rate_per_day_kg)
+      base_shelf_life_hours: shelfLife,
+      q10_factor: q10,
+      processing_rate_per_kg: procRate,
+      cold_storage_rate_per_day_kg: coldRate
     };
 
     try {
@@ -159,6 +177,36 @@ export default function AdminConsoleView({ onOpenDiagnostics }) {
     if (!isSystemAdmin || creatingStaff) return;
     setActionError('');
     setSaveMsg('');
+
+    const cleanName = newStaffName.trim();
+    const cleanEmail = newStaffEmail.trim().toLowerCase();
+    const cleanPhone = newStaffPhone.trim();
+
+    if (cleanName.length < 2 || cleanName.length > 120) {
+      setActionError('Staff name must be between 2 and 120 characters.');
+      return;
+    }
+    if (!cleanEmail && !cleanPhone) {
+      setActionError('Provide either a valid email address or a 10-digit phone number.');
+      return;
+    }
+    if (cleanEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      setActionError('Please enter a valid staff email address.');
+      return;
+    }
+    if (cleanPhone && !/^\d{10}$/.test(cleanPhone)) {
+      setActionError('Staff phone number must be exactly 10 digits.');
+      return;
+    }
+    if (
+      newStaffPassword.length < 8 ||
+      !/[A-Za-z]/.test(newStaffPassword) ||
+      !/\d/.test(newStaffPassword)
+    ) {
+      setActionError('Staff password must be at least 8 characters and include a letter and number.');
+      return;
+    }
+
     setCreatingStaff(true);
 
     try {
@@ -166,9 +214,9 @@ export default function AdminConsoleView({ onOpenDiagnostics }) {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          name: newStaffName.trim(),
-          email: newStaffEmail.trim(),
-          phone: newStaffPhone.trim() || null,
+          name: cleanName,
+          email: cleanEmail || null,
+          phone: cleanPhone || null,
           role: newStaffRole,
           password: newStaffPassword
         })

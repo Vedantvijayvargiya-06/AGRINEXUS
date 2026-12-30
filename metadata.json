@@ -1,0 +1,6 @@
+{
+  "name": "AgriNexus",
+  "description": "AgriNexus is an AI-powered post-harvest decision intelligence platform for Indian farmers and FPOs featuring Q10 spoilage digital twins, 4-pathway profit optimization, cluster freight pooling, and mandi market intelligence.",
+  "requestFramePermissions": ["geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

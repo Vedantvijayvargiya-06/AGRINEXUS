@@ -16,21 +16,25 @@ import { DecayEngine, DEFAULT_CROP_PROFILES } from '../services/decayEngine.js';
 import { DecisionEngine } from '../services/decisionEngine.js';
 import { MarketService } from '../services/marketService.js';
 import { requireAuth, HttpError } from '../security.js';
+import {
+  VALID_BATCH_LIST_STATUSES,
+  VALID_ACTIONS,
+  validatePositiveId,
+  validateEnumField,
+  validateBatchCreatePayload,
+  validateFiniteNumber,
+  validateStringField
+} from '../validators.js';
 
 const router = Router();
-const VALID_ACTIONS = new Set(['sell_now', 'store', 'process', 'redirect']);
-
-function parsePositiveId(raw, label = 'batch ID') {
-  const id = Number(raw);
-  if (!Number.isInteger(id) || id <= 0) {
-    throw new HttpError(400, `Invalid ${label}`);
-  }
-  return id;
-}
 
 router.get('', requireAuth, async (req, res, next) => {
   try {
-    const status = String(req.query.status || 'all');
+    const status = validateEnumField(req.query.status ?? 'all', VALID_BATCH_LIST_STATUSES, {
+      defaultValue: 'all',
+      label: 'batch status',
+      caseInsensitive: true
+    });
     const farmerFilter = req.currentUser.role === 'farmer' ? req.currentUser.id : null;
     const batches = await listBatches({ farmerId: farmerFilter, status });
 
@@ -105,7 +109,7 @@ router.get('', requireAuth, async (req, res, next) => {
 
 router.get('/:batchId', requireAuth, async (req, res, next) => {
   try {
-    const batchId = parsePositiveId(req.params.batchId);
+    const batchId = validatePositiveId(req.params.batchId, 'batch ID');
     const batch = await getBatchById(batchId);
     if (!batch) throw new HttpError(404, 'Batch not found');
 
@@ -170,40 +174,18 @@ router.post('', requireAuth, async (req, res, next) => {
   try {
     const payload = req.body || {};
     const now = new Date();
-    const harvestDt = payload.harvest_time ? new Date(payload.harvest_time) : new Date();
-
-    if (Number.isNaN(harvestDt.getTime())) {
-      throw new HttpError(400, 'Invalid harvest time');
-    }
-    if (harvestDt.getTime() > now.getTime() + 10 * 60000) {
-      throw new HttpError(400, 'Harvest time cannot be in the future');
-    }
-    if (harvestDt.getTime() < now.getTime() - 365 * 86400000) {
-      throw new HttpError(400, 'Harvest time cannot be older than 365 days');
-    }
-
     const supportedCrops = Object.keys(DEFAULT_CROP_PROFILES);
-    const cropInput = String(payload.crop || 'Tomato').trim();
-    const cropMatch = supportedCrops.find((c) => c.toLowerCase() === cropInput.toLowerCase());
-    if (!cropMatch) {
-      throw new HttpError(
-        400,
-        `Unsupported crop '${payload.crop}'. Supported crops: ${supportedCrops.join(', ')}`
-      );
-    }
-
-    const qty = Number(payload.quantity_kg);
-    if (!Number.isFinite(qty) || qty <= 0) {
-      throw new HttpError(400, 'Quantity must be greater than 0 kg');
-    }
-    if (qty > 1000000) {
-      throw new HttpError(400, 'Quantity cannot exceed 1,000,000 kg');
-    }
-
-    const temp = Number(payload.ambient_temp_c ?? 28.0);
-    if (!Number.isFinite(temp) || temp < -20.0 || temp > 65.0) {
-      throw new HttpError(400, 'Ambient temperature must be between -20°C and 65°C');
-    }
+    const {
+      harvestDt,
+      crop: cropMatch,
+      quantity_kg: qty,
+      ambient_temp_c: temp,
+      variety,
+      location,
+      locality,
+      storage_type,
+      photo_url
+    } = validateBatchCreatePayload(payload, supportedCrops);
 
     const farmerId = req.currentUser.id;
     const prefix = cropMatch.slice(0, 3).toUpperCase();
@@ -265,22 +247,18 @@ router.post('', requireAuth, async (req, res, next) => {
         batch_code: code,
         farmer_id: farmerId,
         crop: cropMatch,
-        variety: String(payload.variety || 'Standard Hybrid').trim().slice(0, 120) || 'Standard Hybrid',
+        variety,
         quantity_kg: qty,
         harvest_time: harvestDt,
-        location: String(payload.location || 'Farm Gate').trim().slice(0, 160) || 'Farm Gate',
-        locality: String(payload.locality || 'Kolar').trim().slice(0, 100) || 'Kolar',
+        location,
+        locality,
         ambient_temp_c: temp,
-        storage_type: String(payload.storage_type || 'Ambient Farm Shed').trim().slice(0, 100),
+        storage_type,
         initial_quality: 98.0,
         current_quality: dt.current_quality,
         shelf_life_hrs: dt.remaining_shelf_life_hrs,
         spoilage_risk: dt.spoilage_risk,
-        photo_url:
-          typeof payload.photo_url === 'string' &&
-          (payload.photo_url.startsWith('https://') || payload.photo_url.startsWith('data:image/'))
-            ? payload.photo_url.slice(0, 500000)
-            : null
+        photo_url
       },
       {
         recommended_action: decCalc.recommended_action,
@@ -312,23 +290,30 @@ router.post('', requireAuth, async (req, res, next) => {
 router.post('/confirm-outcome', requireAuth, async (req, res, next) => {
   try {
     const { batch_id, actual_action, actual_value_realised, feedback_notes = null } = req.body || {};
-    const batchId = parsePositiveId(batch_id);
+    const batchId = validatePositiveId(batch_id, 'batch ID');
     const batch = await getBatchById(batchId);
     if (!batch) throw new HttpError(404, 'Batch not found');
 
     if (req.currentUser.role === 'farmer' && batch.farmer_id !== req.currentUser.id) {
       throw new HttpError(403, 'Access denied: you can only confirm outcomes for your own batches');
     }
-
-    const actionClean = String(actual_action || '').trim();
-    if (!VALID_ACTIONS.has(actionClean)) {
-      throw new HttpError(400, 'Invalid action specified');
+    if (batch.status !== 'active') {
+      throw new HttpError(409, 'Outcome has already been logged or batch is archived');
     }
 
-    const realised = Number(actual_value_realised);
-    if (!Number.isFinite(realised) || realised < 0) {
-      throw new HttpError(400, 'Actual value realised must be a non-negative number');
-    }
+    const actionClean = validateEnumField(actual_action, VALID_ACTIONS, { label: 'actual_action' });
+    const realised = validateFiniteNumber(actual_value_realised, {
+      min: 0,
+      max: 1000000000,
+      label: 'Actual value realised'
+    });
+    const notesClean = validateStringField(feedback_notes, {
+      min: 1,
+      max: 500,
+      required: false,
+      defaultValue: null,
+      label: 'Feedback notes'
+    });
 
     const rec = await getLatestRecommendation(batch.id);
     const predictedVal = rec ? rec.best_expected_value : realised;
@@ -344,7 +329,7 @@ router.post('/confirm-outcome', requireAuth, async (req, res, next) => {
       actual_value_realised: realised,
       predicted_value: predictedVal,
       error_pct: errorPct,
-      feedback_notes: feedback_notes ? String(feedback_notes).slice(0, 500) : null
+      feedback_notes: notesClean
     });
 
     return res.json({
@@ -359,7 +344,7 @@ router.post('/confirm-outcome', requireAuth, async (req, res, next) => {
 
 router.put('/:batchId/archive', requireAuth, async (req, res, next) => {
   try {
-    const batchId = parsePositiveId(req.params.batchId);
+    const batchId = validatePositiveId(req.params.batchId, 'batch ID');
     const batch = await getBatchById(batchId);
     if (!batch) throw new HttpError(404, 'Batch not found');
 

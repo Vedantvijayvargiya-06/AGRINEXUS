@@ -40,6 +40,7 @@ export default function AgriNexusAssistModal({ isOpen, onClose, activeBatches = 
   const [isListening, setIsListening] = useState(false);
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [inputError, setInputError] = useState('');
   const [ticketStatus, setTicketStatus] = useState(null);
   const [escalationError, setEscalationError] = useState('');
 
@@ -121,7 +122,30 @@ export default function AgriNexusAssistModal({ isOpen, onClose, activeBatches = 
 
   const handleSend = async (queryToSend) => {
     const query = (queryToSend || inputQuery).trim();
-    if (!query || loading) return;
+    if (loading) return;
+    if (!query) return;
+
+    if (query.length < 2) {
+      setInputError(
+        lang === 'hi'
+          ? 'कृपया कम से कम 2 अक्षर लिखें ताकि सहायक समझ सके।'
+          : 'Please enter at least 2 characters for AgriNexus Assist.'
+      );
+      return;
+    }
+    if (query.length > 1000) {
+      setInputError(
+        lang === 'hi'
+          ? 'प्रश्न 1000 अक्षरों से अधिक नहीं हो सकता।'
+          : 'Question cannot exceed 1000 characters.'
+      );
+      return;
+    }
+
+    const historyPayload = messages
+      .filter((m) => m.id !== 1 && !m.isError && m.text)
+      .slice(-8)
+      .map((m) => ({ sender: m.sender, text: m.text }));
 
     const userMsg = {
       id: Date.now(),
@@ -131,6 +155,7 @@ export default function AgriNexusAssistModal({ isOpen, onClose, activeBatches = 
 
     setMessages((prev) => [...prev, userMsg]);
     setInputQuery('');
+    setInputError('');
     setLoading(true);
     setEscalationError('');
 
@@ -142,7 +167,8 @@ export default function AgriNexusAssistModal({ isOpen, onClose, activeBatches = 
           query,
           user_id: currentUser?.id,
           batch_id: selectedBatchId ? parseInt(selectedBatchId, 10) : null,
-          language: lang
+          language: lang,
+          history: historyPayload
         })
       });
 
@@ -158,7 +184,11 @@ export default function AgriNexusAssistModal({ isOpen, onClose, activeBatches = 
         grounded: data.grounded,
         uncertain: data.uncertain,
         escalate: data.escalate_to_helpdesk,
-        source: data.source
+        source: data.source,
+        modelUsed: data.model_used,
+        validationStatus: data.validation_status,
+        confidenceScore: data.confidence_score,
+        followUpQuestion: data.follow_up_question
       };
       setMessages((prev) => [...prev, botMsg]);
 
@@ -171,10 +201,11 @@ export default function AgriNexusAssistModal({ isOpen, onClose, activeBatches = 
         {
           id: Date.now() + 1,
           sender: 'bot',
+          isError: true,
           text:
             err.message ||
             (lang === 'hi'
-              ? 'नेटवर्क त्रुटि। कृपया पुनः प्रयास करें अथवा एफपीओ डेस्क से संपर्क करें।'
+              ? 'कनेक्शन त्रुटि। कृपया पुनः प्रयास करें अथवा एफपीओ डेस्क से संपर्क करें।'
               : 'Connection error. Please try again or escalate to the FPO desk.'),
           escalate: true
         }
@@ -306,6 +337,8 @@ export default function AgriNexusAssistModal({ isOpen, onClose, activeBatches = 
                 className={`max-w-[82%] min-w-0 break-words rounded-2xl p-3 sm:p-3.5 text-xs sm:text-sm leading-relaxed ${
                   msg.sender === 'user'
                     ? 'bg-slate-900 text-white rounded-tr-none'
+                    : msg.isError
+                    ? 'bg-red-50 border border-red-200 text-red-900 rounded-tl-none'
                     : msg.uncertain
                     ? 'bg-amber-50 border border-amber-200 text-slate-800 rounded-tl-none'
                     : 'bg-white border border-slate-200 text-slate-900 shadow-sm rounded-tl-none'
@@ -313,15 +346,34 @@ export default function AgriNexusAssistModal({ isOpen, onClose, activeBatches = 
               >
                 <div className="whitespace-pre-line break-words">{msg.text}</div>
 
+                {msg.followUpQuestion && !loading && (
+                  <button
+                    type="button"
+                    onClick={() => handleSend(msg.followUpQuestion)}
+                    className="mt-2.5 inline-flex items-center gap-1 px-2.5 py-1 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 rounded-lg text-[11px] font-semibold text-left transition-colors"
+                  >
+                    <Sparkles className="w-3 h-3 shrink-0 text-emerald-600" />
+                    <span>{msg.followUpQuestion}</span>
+                  </button>
+                )}
+
                 {msg.sender === 'bot' && (
                   <div className="mt-2.5 pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
                     <div className="flex flex-wrap items-center gap-1.5">
-                      {msg.grounded && (
+                      {msg.grounded && !msg.isError && (
                         <span className="px-1.5 py-0.5 bg-emerald-50 text-emerald-700 border border-emerald-200 rounded text-[9px] font-bold">
                           ✓ Grounded Telemetry
                         </span>
                       )}
-                      {msg.uncertain && (
+                      {msg.modelUsed && !msg.isError && (
+                        <span className="px-1.5 py-0.5 bg-slate-100 text-slate-600 border border-slate-200 rounded text-[9px] font-semibold">
+                          {msg.modelUsed}
+                          {typeof msg.confidenceScore === 'number'
+                            ? ` • ${Math.round(msg.confidenceScore * 100)}%`
+                            : ''}
+                        </span>
+                      )}
+                      {msg.uncertain && !msg.isError && (
                         <span className="px-1.5 py-0.5 bg-amber-100 text-amber-800 rounded text-[9px] font-bold flex items-center space-x-1">
                           <AlertCircle className="w-3 h-3 shrink-0" />
                           <span>Uncertain (No Guesswork)</span>
@@ -381,39 +433,51 @@ export default function AgriNexusAssistModal({ isOpen, onClose, activeBatches = 
         </div>
 
         {/* Input Bar */}
-        <div className="p-2.5 sm:p-3 bg-white border-t border-slate-200 flex items-center gap-1.5 sm:gap-2">
-          <button
-            type="button"
-            onClick={toggleListening}
-            aria-label="Toggle voice input"
-            className={`p-2 sm:p-2.5 rounded-xl border transition-all shrink-0 ${
-              isListening
-                ? 'bg-red-500 text-white animate-pulse border-red-600'
-                : 'bg-slate-100 hover:bg-slate-200 text-slate-700 border-slate-300'
-            }`}
-            title="Voice Speech-to-Text (Hindi / English)"
-          >
-            {isListening ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
-          </button>
+        <div className="bg-white border-t border-slate-200">
+          {inputError && (
+            <div className="px-3 pt-2 text-[11px] font-semibold text-red-700 flex items-center gap-1">
+              <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+              <span>{inputError}</span>
+            </div>
+          )}
+          <div className="p-2.5 sm:p-3 flex items-center gap-1.5 sm:gap-2">
+            <button
+              type="button"
+              onClick={toggleListening}
+              aria-label="Toggle voice input"
+              className={`p-2 sm:p-2.5 rounded-xl border transition-all shrink-0 ${
+                isListening
+                  ? 'bg-red-500 text-white animate-pulse border-red-600'
+                  : 'bg-slate-100 hover:bg-slate-200 text-slate-700 border-slate-300'
+              }`}
+              title="Voice Speech-to-Text (Hindi / English)"
+            >
+              {isListening ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
+            </button>
 
-          <input
-            type="text"
-            value={inputQuery}
-            onChange={(e) => setInputQuery(e.target.value)}
-            onKeyDown={(e) => e.key === 'Enter' && handleSend()}
-            placeholder={isListening ? t('voice_listening') : t('type_placeholder')}
-            className="flex-1 min-w-0 px-3 sm:px-4 py-2 bg-slate-50 border border-slate-300 rounded-xl text-xs sm:text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500 focus:bg-white"
-          />
+            <input
+              type="text"
+              maxLength={1000}
+              value={inputQuery}
+              onChange={(e) => {
+                setInputQuery(e.target.value);
+                if (inputError) setInputError('');
+              }}
+              onKeyDown={(e) => e.key === 'Enter' && handleSend()}
+              placeholder={isListening ? t('voice_listening') : t('type_placeholder')}
+              className="flex-1 min-w-0 px-3 sm:px-4 py-2 bg-slate-50 border border-slate-300 rounded-xl text-xs sm:text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500 focus:bg-white"
+            />
 
-          <button
-            type="button"
-            onClick={() => handleSend()}
-            disabled={!inputQuery.trim() || loading}
-            aria-label="Send message"
-            className="p-2 sm:p-2.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 text-white rounded-xl shadow-md transition-colors shrink-0"
-          >
-            <Send className="w-4 h-4" />
-          </button>
+            <button
+              type="button"
+              onClick={() => handleSend()}
+              disabled={!inputQuery.trim() || loading}
+              aria-label="Send message"
+              className="p-2 sm:p-2.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 text-white rounded-xl shadow-md transition-colors shrink-0"
+            >
+              <Send className="w-4 h-4" />
+            </button>
+          </div>
         </div>
       </div>
     </div>

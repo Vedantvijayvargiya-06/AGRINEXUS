@@ -54,6 +54,12 @@ import {
   buildGoogleAuthorizeUrl,
   renderOAuthCallbackHtml
 } from '../services/googleOAuth.js';
+import {
+  VALID_LANGUAGES,
+  sanitizeControlChars,
+  validateStringField,
+  validateEnumField
+} from '../validators.js';
 
 const router = Router();
 
@@ -130,11 +136,17 @@ function validatePasswordInput(password) {
   if (typeof password !== 'string' || password.length < 8 || password.length > 128 || !password.trim()) {
     throw new HttpError(400, 'Password must be between 8 and 128 characters long');
   }
+  if (/[\u0000-\u001F\u007F]/.test(password)) {
+    throw new HttpError(400, 'Password contains invalid control characters');
+  }
+  if (!/[A-Za-z]/.test(password) || !/\d/.test(password)) {
+    throw new HttpError(400, 'Password must include at least one letter and one number');
+  }
   return password;
 }
 
 function validateNameInput(name) {
-  const cleaned = String(name || '').trim();
+  const cleaned = sanitizeControlChars(name).trim();
   if (cleaned.length < 2 || cleaned.length > 120) {
     throw new HttpError(400, 'Full name must be between 2 and 120 characters');
   }
@@ -599,9 +611,25 @@ router.post('/signup', async (req, res, next) => {
       throw new HttpError(400, 'Email already registered');
     }
 
-    const locality = String(body.locality || 'Kolar, Karnataka').trim().slice(0, 120) || 'Kolar, Karnataka';
-    const fpoId = String(body.fpo_id || 'FPO-KOLAR-01').trim().slice(0, 60) || 'FPO-KOLAR-01';
-    const langPref = body.language_preference === 'hi' ? 'hi' : 'en';
+    const locality = validateStringField(body.locality, {
+      min: 2,
+      max: 120,
+      required: false,
+      defaultValue: 'Kolar, Karnataka',
+      label: 'Locality'
+    });
+    const fpoId = validateStringField(body.fpo_id, {
+      min: 2,
+      max: 60,
+      required: false,
+      defaultValue: 'FPO-KOLAR-01',
+      label: 'FPO ID'
+    });
+    const langPref = validateEnumField(body.language_preference ?? 'en', VALID_LANGUAGES, {
+      defaultValue: 'en',
+      label: 'Language preference',
+      caseInsensitive: true
+    });
 
     const newUser = await createUser({
       name: cleanName,
@@ -663,6 +691,30 @@ router.post('/admin/create-user', requireRole('admin'), async (req, res, next) =
       throw new HttpError(400, 'Email already registered');
     }
 
+    if (body.is_approved !== undefined && typeof body.is_approved !== 'boolean') {
+      throw new HttpError(400, 'is_approved must be a boolean');
+    }
+
+    const locality = validateStringField(body.locality, {
+      min: 2,
+      max: 120,
+      required: false,
+      defaultValue: 'Kolar, Karnataka',
+      label: 'Locality'
+    });
+    const fpoId = validateStringField(body.fpo_id, {
+      min: 2,
+      max: 60,
+      required: false,
+      defaultValue: 'FPO-KOLAR-01',
+      label: 'FPO ID'
+    });
+    const langPref = validateEnumField(body.language_preference ?? 'en', VALID_LANGUAGES, {
+      defaultValue: 'en',
+      label: 'Language preference',
+      caseInsensitive: true
+    });
+
     const newUser = await createUser({
       name: cleanName,
       phone: cleanPhone,
@@ -670,9 +722,9 @@ router.post('/admin/create-user', requireRole('admin'), async (req, res, next) =
       password_hash: hashPassword(validPassword),
       role: requestedRole,
       auth_provider: 'password',
-      fpo_id: String(body.fpo_id || 'FPO-KOLAR-01').trim().slice(0, 60),
-      locality: String(body.locality || 'Kolar, Karnataka').trim().slice(0, 120),
-      language_preference: body.language_preference === 'hi' ? 'hi' : 'en',
+      fpo_id: fpoId,
+      locality,
+      language_preference: langPref,
       is_approved: body.is_approved !== false
     });
 

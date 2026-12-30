@@ -13,6 +13,7 @@ const { DecisionEngine } = await import('../services/decisionEngine.js');
 const { ClusterOptimizer } = await import('../services/clusterOptimizer.js');
 const { ReportingService } = await import('../services/reportingService.js');
 const { AgriNexusAssist } = await import('../services/agrinexusAssist.js');
+const { setGeminiInteractionsOverrideForTests } = await import('../services/geminiClient.js');
 const { inferCropCategory, resolveMandiDistance } = await import('../services/marketService.js');
 const {
   closeStore,
@@ -1636,6 +1637,17 @@ test('Database schema, PostgreSQL SQL translator, PII masking, login_history, as
   const { server, baseUrl } = await startServer(dbPath);
 
   try {
+    setGeminiInteractionsOverrideForTests(async () => ({
+      output_text: JSON.stringify({
+        answer: 'To decide between cold storage and selling tomato now, compare net returns based on your Q10 spoilage risk and prevailing mandi prices.',
+        grounded: true,
+        uncertain: false,
+        escalate_to_helpdesk: false,
+        confidence_score: 0.95,
+        follow_up_question: 'Would you like to check terminal mandi prices?'
+      })
+    }));
+
     // 2. Claim admin & check login_history / last_login_at
     const claimRes = await fetch(`${baseUrl}/api/auth/admin-setup`, {
       method: 'POST',
@@ -1744,6 +1756,7 @@ test('Database schema, PostgreSQL SQL translator, PII masking, login_history, as
       'Raw email must never appear in masked login_history'
     );
   } finally {
+    setGeminiInteractionsOverrideForTests(null);
     await stopServer(server);
     cleanupDbFiles(dbPath);
   }

@@ -96,3 +96,48 @@ export const RATE_LIMIT_API_PER_MINUTE = Math.max(
 );
 const rawPort = parseInt(process.env.PORT || '3000', 10) || 3000;
 export const PORT = !IS_PRODUCTION && rawPort === 8080 ? 3000 : rawPort;
+
+export const DEFAULT_GEMINI_MODEL = 'gemini-helium';
+export const DEPRECATED_GEMINI_MODELS = new Set([
+  'gemini-1.5-flash',
+  'gemini-1.5-pro',
+  'gemini-pro',
+  'gemini-2.0-flash',
+  'gemini-2.0-pro',
+  'gemini-2.0-flash-thinking'
+]);
+export const VALID_GEMINI_TEXT_MODELS = new Set([
+  'gemini-helium',
+  'gemini-4-hydrogen',
+  'gemini-3.5-flash-lite',
+  'gemini-4-neon',
+  'gemini-4-argon',
+  'gemini-4-carbon'
+]);
+
+export function resolveGeminiModel(rawModel = process.env.GEMINI_MODEL) {
+  const cleaned = String(rawModel || '')
+    .trim()
+    .replace(/^models\//i, '')
+    .toLowerCase();
+  if (!cleaned) {
+    return {
+      model: DEFAULT_GEMINI_MODEL,
+      configured: false,
+      remediated_from: null
+    };
+  }
+  if (DEPRECATED_GEMINI_MODELS.has(cleaned) || !VALID_GEMINI_TEXT_MODELS.has(cleaned)) {
+    return {
+      model: DEFAULT_GEMINI_MODEL,
+      configured: true,
+      remediated_from: cleaned
+    };
+  }
+  return {
+    model: cleaned,
+    configured: true,
+    remediated_from: null
+  };
+}
+
