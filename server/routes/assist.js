@@ -5,7 +5,9 @@ import {
   getCropConstant,
   getLatestRecommendation,
   listMarketPrices,
-  createEscalation
+  createEscalation,
+  createAssistLog,
+  listAssistLogsForUser
 } from '../store.js';
 import { AgriNexusAssist } from '../services/agrinexusAssist.js';
 import { DecayEngine } from '../services/decayEngine.js';
@@ -13,7 +15,17 @@ import { requireAuth, HttpError } from '../security.js';
 
 const router = Router();
 
-router.post('/chat', requireAuth, (req, res, next) => {
+router.get('/history', requireAuth, async (req, res, next) => {
+  try {
+    const limit = Number(req.query.limit) || 20;
+    const rows = await listAssistLogsForUser(req.currentUser.id, limit);
+    return res.json(rows);
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/chat', requireAuth, async (req, res, next) => {
   try {
     const { query, batch_id = null, language = 'en' } = req.body || {};
     const cleanQuery = String(query || '').trim();
@@ -28,13 +40,13 @@ router.post('/chat', requireAuth, (req, res, next) => {
       if (!Number.isInteger(batchId) || batchId <= 0) {
         throw new HttpError(400, 'Invalid batch_id');
       }
-      const batch = getBatchById(batchId);
+      const batch = await getBatchById(batchId);
       if (batch) {
         if (req.currentUser.role === 'farmer' && batch.farmer_id !== req.currentUser.id) {
           throw new HttpError(403, 'Access denied: you can only ask about your own batches');
         }
 
-        const cropOverride = getCropConstant(batch.crop);
+        const cropOverride = await getCropConstant(batch.crop);
         const dt = DecayEngine.computeBatchDigitalTwin({
           crop: batch.crop,
           harvestTime: batch.harvest_time,
@@ -42,7 +54,7 @@ router.post('/chat', requireAuth, (req, res, next) => {
           initialQuality: batch.initial_quality,
           cropProfileOverride: cropOverride
         });
-        const rec = getLatestRecommendation(batch.id);
+        const rec = await getLatestRecommendation(batch.id);
         const recAction = rec ? rec.recommended_action : 'sell_now';
 
         batchCtx = {
@@ -81,15 +93,14 @@ router.post('/chat', requireAuth, (req, res, next) => {
       }
     }
 
-    const marketCtx = listMarketPrices()
-      .slice(0, 5)
-      .map((mp) => ({
-        crop: mp.crop,
-        mandi: mp.mandi,
-        modal_price_per_kg: mp.modal_price_per_kg,
-        trend: mp.trend,
-        arrivals_tonnes: mp.arrivals_tonnes
-      }));
+    const allPrices = await listMarketPrices();
+    const marketCtx = allPrices.slice(0, 5).map((mp) => ({
+      crop: mp.crop,
+      mandi: mp.mandi,
+      modal_price_per_kg: mp.modal_price_per_kg,
+      trend: mp.trend,
+      arrivals_tonnes: mp.arrivals_tonnes
+    }));
 
     const response = AgriNexusAssist.answerQuery({
       query: cleanQuery.slice(0, 1000),
@@ -98,13 +109,22 @@ router.post('/chat', requireAuth, (req, res, next) => {
       marketContext: marketCtx
     });
 
+    await createAssistLog({
+      user_id: req.currentUser.id,
+      batch_id: batchCtx?.id || null,
+      language: language === 'hi' ? 'hi' : 'en',
+      query_text: cleanQuery.slice(0, 1000),
+      answer_text: response.answer,
+      escalated: Boolean(response.escalate_to_helpdesk)
+    });
+
     return res.json(response);
   } catch (err) {
     next(err);
   }
 });
 
-router.post('/escalate-helpdesk', requireAuth, (req, res, next) => {
+router.post('/escalate-helpdesk', requireAuth, async (req, res, next) => {
   try {
     const { batch_id = null, issue_topic = 'Post-Harvest Decision Escalation', query_text = '' } =
       req.body || {};
@@ -115,7 +135,7 @@ router.post('/escalate-helpdesk', requireAuth, (req, res, next) => {
       if (!Number.isInteger(parsed) || parsed <= 0) {
         throw new HttpError(400, 'Invalid batch_id');
       }
-      const batch = getBatchById(parsed);
+      const batch = await getBatchById(parsed);
       if (batch) {
         if (req.currentUser.role === 'farmer' && batch.farmer_id !== req.currentUser.id) {
           throw new HttpError(403, 'Access denied');
@@ -126,7 +146,7 @@ router.post('/escalate-helpdesk', requireAuth, (req, res, next) => {
 
     const suffix = crypto.randomInt(1000, 10000);
     const ticketId = `TICKET-FPO-${req.currentUser.id}-${suffix}`;
-    createEscalation({
+    await createEscalation({
       ticket_id: ticketId,
       user_id: req.currentUser.id,
       batch_id: validBatchId,

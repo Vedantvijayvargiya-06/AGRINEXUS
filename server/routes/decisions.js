@@ -12,25 +12,27 @@ import { requireAuth, HttpError } from '../security.js';
 
 const router = Router();
 
-router.get('/batch/:batchId', requireAuth, (req, res, next) => {
+router.get('/batch/:batchId', requireAuth, async (req, res, next) => {
   try {
     const batchId = Number(req.params.batchId);
     if (!Number.isInteger(batchId) || batchId <= 0) {
       throw new HttpError(400, 'Invalid batch ID');
     }
 
-    const batch = getBatchById(batchId);
+    const batch = await getBatchById(batchId);
     if (!batch) throw new HttpError(404, 'Batch not found');
 
     if (req.currentUser.role === 'farmer' && batch.farmer_id !== req.currentUser.id) {
       throw new HttpError(403, 'Access denied: you can only view your own batch decisions');
     }
 
-    const rec = getLatestRecommendation(batch.id);
+    const rec = await getLatestRecommendation(batch.id);
     if (!rec) {
-      const marketFeed = listMarketPrices();
+      const [marketFeed, cropOverride] = await Promise.all([
+        listMarketPrices(),
+        getCropConstant(batch.crop)
+      ]);
       const altMandi = MarketService.getBestAlternateMarket(batch.crop, '', marketFeed);
-      const cropOverride = getCropConstant(batch.crop);
       const elapsedHrs = Math.max(
         0,
         (Date.now() - new Date(batch.harvest_time).getTime()) / 3600000
@@ -72,11 +74,11 @@ router.get('/batch/:batchId', requireAuth, (req, res, next) => {
   }
 });
 
-router.post('/simulate', requireAuth, (req, res, next) => {
+router.post('/simulate', requireAuth, async (req, res, next) => {
   try {
     const p = req.body || {};
     const crop = String(p.crop || 'Tomato').trim();
-    const cropOverride = getCropConstant(crop);
+    const cropOverride = await getCropConstant(crop);
 
     const qty = Number(p.quantity_kg ?? 1200.0);
     if (!Number.isFinite(qty) || qty <= 0 || qty > 1000000) {

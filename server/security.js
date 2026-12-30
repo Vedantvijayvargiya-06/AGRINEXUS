@@ -88,9 +88,9 @@ export function decodeAccessToken(token) {
   }
 }
 
-export function generateOtp(phone) {
+export async function generateOtp(phone) {
   const nowSec = Date.now() / 1000;
-  const existing = getOtpRecord(phone);
+  const existing = await getOtpRecord(phone);
   if (existing) {
     const elapsed = nowSec - existing.createdAt;
     if (elapsed < OTP_RESEND_COOLDOWN_SECONDS && !existing.used) {
@@ -104,7 +104,7 @@ export function generateOtp(phone) {
   const otpCode = String(crypto.randomInt(100000, 1000000));
   const otpHash = crypto.createHash('sha256').update(otpCode).digest('hex');
 
-  upsertOtpRecord(phone, {
+  await upsertOtpRecord(phone, {
     otpHash,
     createdAt: nowSec,
     attempts: 0,
@@ -114,9 +114,9 @@ export function generateOtp(phone) {
   return { otpCode, isNew: true };
 }
 
-export function verifyOtp(phone, otpCode) {
+export async function verifyOtp(phone, otpCode) {
   const nowSec = Date.now() / 1000;
-  const record = getOtpRecord(phone);
+  const record = await getOtpRecord(phone);
   if (!record) {
     throw new HttpError(
       400,
@@ -127,13 +127,13 @@ export function verifyOtp(phone, otpCode) {
     throw new HttpError(400, 'This OTP has already been used. Please request a new one.');
   }
   if (nowSec - record.createdAt > OTP_EXPIRY_SECONDS) {
-    deleteOtpRecord(phone);
+    await deleteOtpRecord(phone);
     throw new HttpError(400, 'OTP has expired. Please request a new one.');
   }
 
   const nextAttempts = record.attempts + 1;
   if (nextAttempts > OTP_MAX_ATTEMPTS) {
-    deleteOtpRecord(phone);
+    await deleteOtpRecord(phone);
     throw new HttpError(429, 'Too many incorrect OTP attempts. Please request a new OTP.');
   }
 
@@ -141,12 +141,12 @@ export function verifyOtp(phone, otpCode) {
   const a = Buffer.from(otpHash, 'hex');
   const b = Buffer.from(record.otpHash, 'hex');
   if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
-    updateOtpRecordState(phone, nextAttempts, false);
+    await updateOtpRecordState(phone, nextAttempts, false);
     const remaining = OTP_MAX_ATTEMPTS - nextAttempts;
     throw new HttpError(401, `Incorrect OTP. ${remaining} attempts remaining.`);
   }
 
-  updateOtpRecordState(phone, nextAttempts, true);
+  await updateOtpRecordState(phone, nextAttempts, true);
   return true;
 }
 
@@ -208,7 +208,7 @@ export function checkRateLimit(key, maxRequests, windowSeconds = 60) {
   rateLimitStore.set(key, timestamps);
 }
 
-export function requireAuth(req, res, next) {
+export async function requireAuth(req, res, next) {
   try {
     const token = extractRequestAuthToken(req);
     if (!token) {
@@ -222,7 +222,7 @@ export function requireAuth(req, res, next) {
     if (!Number.isInteger(userId) || userId <= 0) {
       return res.status(401).json({ detail: 'Invalid token: missing user identity' });
     }
-    const user = getUserById(userId);
+    const user = await getUserById(userId);
     if (!user) {
       return res.status(401).json({ detail: 'User not found' });
     }

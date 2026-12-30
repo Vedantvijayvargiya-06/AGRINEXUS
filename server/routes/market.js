@@ -23,25 +23,26 @@ import { requireAuth, requireRole, checkRateLimit, HttpError } from '../security
 
 const router = Router();
 
-router.get('/prices', requireAuth, (req, res) => {
-  const crop = req.query.crop || null;
-  const categoryFilter =
-    typeof req.query.category === 'string' && req.query.category.trim().toLowerCase() !== 'all'
-      ? req.query.category.trim().toLowerCase()
-      : null;
-  const liveOnly = req.query.live_only === 'true' || req.query.live_only === '1';
+router.get('/prices', requireAuth, async (req, res, next) => {
+  try {
+    const crop = req.query.crop || null;
+    const categoryFilter =
+      typeof req.query.category === 'string' && req.query.category.trim().toLowerCase() !== 'all'
+        ? req.query.category.trim().toLowerCase()
+        : null;
+    const liveOnly = req.query.live_only === 'true' || req.query.live_only === '1';
 
-  const hasCoords =
-    req.query.lat !== undefined &&
-    req.query.lng !== undefined &&
-    String(req.query.lat).trim() !== '' &&
-    String(req.query.lng).trim() !== '' &&
-    Number.isFinite(Number(req.query.lat)) &&
-    Number.isFinite(Number(req.query.lng));
-  const userLat = hasCoords ? Number(req.query.lat) : null;
-  const userLng = hasCoords ? Number(req.query.lng) : null;
+    const hasCoords =
+      req.query.lat !== undefined &&
+      req.query.lng !== undefined &&
+      String(req.query.lat).trim() !== '' &&
+      String(req.query.lng).trim() !== '' &&
+      Number.isFinite(Number(req.query.lat)) &&
+      Number.isFinite(Number(req.query.lng));
+    const userLat = hasCoords ? Number(req.query.lat) : null;
+    const userLng = hasCoords ? Number(req.query.lng) : null;
 
-  let prices = listMarketPrices(crop);
+    let prices = await listMarketPrices(crop);
 
   if (liveOnly) {
     prices = prices.filter(
@@ -86,12 +87,16 @@ router.get('/prices', requireAuth, (req, res) => {
     mapped = mapped.filter((p) => p.category.toLowerCase() === categoryFilter);
   }
 
-  res.json(mapped);
+    res.json(mapped);
+  } catch (err) {
+    next(err);
+  }
 });
 
-router.get('/status', requireAuth, (req, res) => {
-  const { configured } = getLiveMarketConfig();
-  const prices = listMarketPrices();
+router.get('/status', requireAuth, async (req, res, next) => {
+  try {
+    const { configured } = getLiveMarketConfig();
+    const prices = await listMarketPrices();
   let liveCount = 0;
   let overrideCount = 0;
   let demoCount = 0;
@@ -114,16 +119,19 @@ router.get('/status', requireAuth, (req, res) => {
     }
   }
 
-  res.json({
-    live_configured: configured,
-    provider: 'Agmarknet (data.gov.in)',
-    live_count: liveCount,
-    override_count: overrideCount,
-    demo_count: demoCount,
-    categories,
-    supported_categories: HARVEST_CATEGORIES,
-    last_live_sync: lastLiveSync
-  });
+    res.json({
+      live_configured: configured,
+      provider: 'Agmarknet (data.gov.in)',
+      live_count: liveCount,
+      override_count: overrideCount,
+      demo_count: demoCount,
+      categories,
+      supported_categories: HARVEST_CATEGORIES,
+      last_live_sync: lastLiveSync
+    });
+  } catch (err) {
+    next(err);
+  }
 });
 
 router.post('/sync-live', requireAuth, async (req, res, next) => {
@@ -163,7 +171,7 @@ router.post('/sync-live', requireAuth, async (req, res, next) => {
       });
     }
 
-    const result = upsertLiveMarketPrices(liveEntries);
+    const result = await upsertLiveMarketPrices(liveEntries);
     return res.json({
       ...result,
       source: 'agmarknet_live',
@@ -174,7 +182,7 @@ router.post('/sync-live', requireAuth, async (req, res, next) => {
   }
 });
 
-router.post('/override-price', requireRole('admin', 'fpo_admin'), (req, res, next) => {
+router.post('/override-price', requireRole('admin', 'fpo_admin'), async (req, res, next) => {
   try {
     const { market_price_id, new_modal_price } = req.body || {};
     const mpId = Number(market_price_id);
@@ -182,7 +190,7 @@ router.post('/override-price', requireRole('admin', 'fpo_admin'), (req, res, nex
       throw new HttpError(400, 'Invalid market_price_id');
     }
 
-    const mp = getMarketPriceById(mpId);
+    const mp = await getMarketPriceById(mpId);
     if (!mp) throw new HttpError(404, 'Market price entry not found');
 
     const nextPrice = Number(new_modal_price);
@@ -195,7 +203,7 @@ router.post('/override-price', requireRole('admin', 'fpo_admin'), (req, res, nex
     const trend = diffPct > 0 ? 'rising' : diffPct < 0 ? 'falling' : 'flat';
     const diffStr = diffPct >= 0 ? `+${diffPct}` : `${diffPct}`;
 
-    const farmers = listUsers().filter((u) => u.role === 'farmer');
+    const farmers = (await listUsers()).filter((u) => u.role === 'farmer');
     const notifications = farmers.map((f) => ({
       user_id: f.id,
       batch_id: null,
@@ -211,7 +219,7 @@ router.post('/override-price', requireRole('admin', 'fpo_admin'), (req, res, nex
     const nextMin = Math.min(mp.min_price_per_kg, nextPrice);
     const nextMax = Math.max(mp.max_price_per_kg, nextPrice);
 
-    const updated = updateMarketPriceAndNotifyFarmers(
+    const updated = await updateMarketPriceAndNotifyFarmers(
       mp.id,
       {
         modal_price_per_kg: nextPrice,
@@ -224,8 +232,11 @@ router.post('/override-price', requireRole('admin', 'fpo_admin'), (req, res, nex
     );
 
     // Recalculate recommendations for active batches of the updated crop
-    const allPrices = listMarketPrices();
-    const cropOverride = getCropConstant(updated.crop);
+    const [allPrices, cropOverride, activeBatches] = await Promise.all([
+      listMarketPrices(),
+      getCropConstant(updated.crop),
+      listBatches({ status: 'active' })
+    ]);
     const altMandi = MarketService.getBestAlternateMarket(updated.crop, '', allPrices);
     const localMandi =
       allPrices.find((m) => m.crop.toLowerCase() === updated.crop.toLowerCase() && m.distance_km <= 80) ||
@@ -233,7 +244,7 @@ router.post('/override-price', requireRole('admin', 'fpo_admin'), (req, res, nex
     const localPrice =
       localMandi?.modal_price_per_kg ?? cropOverride?.base_fresh_price_per_kg ?? updated.modal_price_per_kg;
 
-    const affectedBatches = listBatches({ status: 'active' }).filter(
+    const affectedBatches = activeBatches.filter(
       (b) => b.crop.toLowerCase() === updated.crop.toLowerCase()
     );
     const now = new Date();
@@ -257,7 +268,7 @@ router.post('/override-price', requireRole('admin', 'fpo_admin'), (req, res, nex
         distanceAlternateKm: altMandi.distance_km ?? 140.0,
         cropProfileOverride: cropOverride
       });
-      insertRecommendationForBatch(batch.id, {
+      await insertRecommendationForBatch(batch.id, {
         recommended_action: decCalc.recommended_action,
         net_value_sell: decCalc.net_values.sell_now,
         net_value_store: decCalc.net_values.store,

@@ -14,7 +14,17 @@ const { ClusterOptimizer } = await import('../services/clusterOptimizer.js');
 const { ReportingService } = await import('../services/reportingService.js');
 const { AgriNexusAssist } = await import('../services/agrinexusAssist.js');
 const { inferCropCategory, resolveMandiDistance } = await import('../services/marketService.js');
-const { closeStore, getUserByEmail, getUserByPhone, updateUserApproval, updateUserAuthState, upsertOtpRecord, deleteOtpRecord } = await import('../store.js');
+const {
+  closeStore,
+  getUserByEmail,
+  getUserByPhone,
+  updateUserApproval,
+  updateUserAuthState,
+  upsertOtpRecord,
+  deleteOtpRecord,
+  translateSqlForPg,
+  maskAuthIdentifier
+} = await import('../store.js');
 const { resetRateLimits, generateOtp } = await import('../security.js');
 const { resetLocationCache } = await import('../routes/location.js');
 const {
@@ -54,7 +64,7 @@ async function startServer(dbPath) {
 
 async function stopServer(server) {
   await new Promise((resolve) => server.close(resolve));
-  closeStore();
+  await closeStore();
 }
 
 test('DecayEngine applies Q10 temperature acceleration accurately', () => {
@@ -492,11 +502,11 @@ test('Auth OTP setup enforces approval, lockout, and whitespace password checks'
     assert.equal(otpJson.demo_note, null);
 
     // Clear cooldown so test can generate a deterministic OTP directly
-    deleteOtpRecord('9666655555');
-    const { otpCode } = generateOtp('9666655555');
+    await deleteOtpRecord('9666655555');
+    const { otpCode } = await generateOtp('9666655555');
 
-    const user = getUserByEmail('lockout@example.com');
-    updateUserApproval(user.id, false);
+    const user = await getUserByEmail('lockout@example.com');
+    await updateUserApproval(user.id, false);
 
     const setupBlocked = await fetch(`${baseUrl}/api/auth/setup-password-with-otp`, {
       method: 'POST',
@@ -510,8 +520,8 @@ test('Auth OTP setup enforces approval, lockout, and whitespace password checks'
     assert.equal(setupBlocked.status, 403);
 
     // Re-approve, lock user via failed attempts, confirm OTP reset fails 403
-    updateUserApproval(user.id, true);
-    updateUserAuthState(user.id, 0, new Date(Date.now() + 15 * 60000));
+    await updateUserApproval(user.id, true);
+    await updateUserAuthState(user.id, 0, new Date(Date.now() + 15 * 60000));
     const lockedSetup = await fetch(`${baseUrl}/api/auth/setup-password-with-otp`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -524,7 +534,7 @@ test('Auth OTP setup enforces approval, lockout, and whitespace password checks'
     assert.equal(lockedSetup.status, 403);
 
     // Unlock user and confirm valid OTP resets password cleanly
-    updateUserAuthState(user.id, 0, null);
+    await updateUserAuthState(user.id, 0, null);
     const validSetup = await fetch(`${baseUrl}/api/auth/setup-password-with-otp`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -720,7 +730,7 @@ test('Demo OTP flow: exposes inline demo_otp strictly for 6 predefined accounts 
 
     // 3. Resend cooldown enforcement on active unused OTP
     resetRateLimits();
-    deleteOtpRecord('9876543210');
+    await deleteOtpRecord('9876543210');
     const firstReq = await fetch(`${baseUrl}/api/auth/request-otp`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -735,7 +745,7 @@ test('Demo OTP flow: exposes inline demo_otp strictly for 6 predefined accounts 
     assert.equal(secondReq.status, 429);
 
     // 4. 5-minute OTP expiration enforcement
-    deleteOtpRecord('9876543212');
+    await deleteOtpRecord('9876543212');
     const expReq = await fetch(`${baseUrl}/api/auth/request-otp`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -743,7 +753,7 @@ test('Demo OTP flow: exposes inline demo_otp strictly for 6 predefined accounts 
     });
     const expJson = await expReq.json();
     const { default: cryptoMod } = await import('node:crypto');
-    upsertOtpRecord('9876543212', {
+    await upsertOtpRecord('9876543212', {
       otpHash: cryptoMod.createHash('sha256').update(expJson.demo_otp).digest('hex'),
       createdAt: Date.now() / 1000 - 305,
       attempts: 0,
@@ -757,7 +767,7 @@ test('Demo OTP flow: exposes inline demo_otp strictly for 6 predefined accounts 
     assert.equal(expiredLoginRes.status, 400);
 
     // 5. Invalid OTP rejection & lockout after 5 wrong attempts
-    deleteOtpRecord('9876543211');
+    await deleteOtpRecord('9876543211');
     const lockReq = await fetch(`${baseUrl}/api/auth/request-otp`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -779,8 +789,8 @@ test('Demo OTP flow: exposes inline demo_otp strictly for 6 predefined accounts 
       body: JSON.stringify({ phone: '9876543211', otp: lockJson.demo_otp })
     });
     assert.equal(lockedRes.status, 403);
-    const farmerUser = getUserByPhone('9876543211');
-    updateUserAuthState(farmerUser.id, 0, null);
+    const farmerUser = await getUserByPhone('9876543211');
+    await updateUserAuthState(farmerUser.id, 0, null);
 
     // 6. Non-demo registered farmer AND arbitrary unregistered number NEVER receive demo_otp
     resetRateLimits();
@@ -814,7 +824,7 @@ test('Demo OTP flow: exposes inline demo_otp strictly for 6 predefined accounts 
 
     // 7. When DEMO_OTP_DISPLAY_ENABLED is disabled, even predefined demo numbers do NOT return demo_otp
     process.env.DEMO_OTP_DISPLAY_ENABLED = 'false';
-    deleteOtpRecord('9876543210');
+    await deleteOtpRecord('9876543210');
     const disabledRes = await fetch(`${baseUrl}/api/auth/request-otp`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -1607,6 +1617,133 @@ test('Auth session cookie persists across page reloads and clears on explicit lo
   } finally {
     if (prevDemoOtp === undefined) delete process.env.DEMO_OTP_DISPLAY_ENABLED;
     else process.env.DEMO_OTP_DISPLAY_ENABLED = prevDemoOtp;
+    await stopServer(server);
+    cleanupDbFiles(dbPath);
+  }
+});
+
+test('Database schema, PostgreSQL SQL translator, PII masking, login_history, assist_logs, and admin database overview RBAC work end-to-end', async () => {
+  // 1. Unit tests: PostgreSQL parameter translator ignores '?' inside string literals
+  assert.equal(
+    translateSqlForPg("SELECT * FROM users WHERE email = ? AND note = '?' AND id = ?"),
+    "SELECT * FROM users WHERE email = $1 AND note = '?' AND id = $2"
+  );
+  assert.equal(maskAuthIdentifier('ramesh.farmer@agrinexus.org'), 'ra***@agrinexus.org');
+  assert.equal(maskAuthIdentifier('9876543210'), '98******10');
+
+  resetRateLimits();
+  const dbPath = tempDbPath('agrinexus-db-audit');
+  const { server, baseUrl } = await startServer(dbPath);
+
+  try {
+    // 2. Claim admin & check login_history / last_login_at
+    const claimRes = await fetch(`${baseUrl}/api/auth/admin-setup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password: 'AdminStrongPassword1!' })
+    });
+    assert.equal(claimRes.status, 200);
+    const claimJson = await claimRes.json();
+    const adminToken = claimJson.access_token;
+    assert.ok(claimJson.user.last_login_at);
+
+    // 3. Farmer signup + failed password attempt + assist Q&A persistence
+    const signupRes = await fetch(`${baseUrl}/api/auth/signup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Audit Test Farmer',
+        phone: '9333322222',
+        email: 'audit.farmer@example.com',
+        password: 'AuditPassword123!',
+        role: 'farmer'
+      })
+    });
+    assert.equal(signupRes.status, 201);
+    const signupJson = await signupRes.json();
+    const farmerToken = signupJson.access_token;
+    assert.ok(signupJson.user.last_login_at);
+
+    // Trigger failed password attempt to confirm failed audit event recorded cleanly
+    const badLogin = await fetch(`${baseUrl}/api/auth/login-password`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'audit.farmer@example.com',
+        password: 'WrongPassword123!'
+      })
+    });
+    assert.equal(badLogin.status, 401);
+
+    // Farmer sends AgriNexus Assist query -> persisted in assist_logs & readable via /history
+    const assistRes = await fetch(`${baseUrl}/api/assist/chat`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${farmerToken}`
+      },
+      body: JSON.stringify({
+        query: 'How should I decide between cold storage and selling tomato now?',
+        language: 'en'
+      })
+    });
+    assert.equal(assistRes.status, 200);
+
+    const historyRes = await fetch(`${baseUrl}/api/assist/history`, {
+      headers: { Authorization: `Bearer ${farmerToken}` }
+    });
+    assert.equal(historyRes.status, 200);
+    const historyJson = await historyRes.json();
+    assert.ok(historyJson.length >= 1);
+    assert.match(historyJson[0].query_text, /cold storage/i);
+
+    // 4. RBAC: Farmer is strictly forbidden from viewing /api/admin/database-overview
+    const farmerDbRes = await fetch(`${baseUrl}/api/admin/database-overview`, {
+      headers: { Authorization: `Bearer ${farmerToken}` }
+    });
+    assert.equal(farmerDbRes.status, 403);
+
+    // 5. Admin views full 14-table database overview + masked recent_logins
+    const adminDbRes = await fetch(`${baseUrl}/api/admin/database-overview`, {
+      headers: { Authorization: `Bearer ${adminToken}` }
+    });
+    assert.equal(adminDbRes.status, 200);
+    const dbOverview = await adminDbRes.json();
+
+    assert.equal(dbOverview.total_tables, 14);
+    assert.ok(dbOverview.total_records > 0);
+    const tableNames = dbOverview.tables.map((t) => t.name);
+    for (const expectedTable of [
+      'users',
+      'login_history',
+      'otp_records',
+      'batches',
+      'recommendations',
+      'outcomes',
+      'clusters',
+      'market_prices',
+      'crop_constants',
+      'notifications',
+      'assist_logs',
+      'escalations',
+      'error_logs',
+      'diagnostic_runs'
+    ]) {
+      assert.ok(tableNames.includes(expectedTable), `Missing table ${expectedTable}`);
+    }
+
+    const assistTable = dbOverview.tables.find((t) => t.name === 'assist_logs');
+    assert.ok(assistTable.row_count >= 1);
+
+    assert.ok(Array.isArray(dbOverview.recent_logins) && dbOverview.recent_logins.length >= 3);
+    const failedEvent = dbOverview.recent_logins.find((e) => e.status === 'failed');
+    assert.ok(failedEvent, 'Expected failed login attempt in login_history');
+    assert.equal(failedEvent.identifier_masked, 'au***@example.com');
+    assert.ok(
+      !JSON.stringify(dbOverview.recent_logins).includes('audit.farmer@example.com'),
+      'Raw email must never appear in masked login_history'
+    );
+  } finally {
     await stopServer(server);
     cleanupDbFiles(dbPath);
   }

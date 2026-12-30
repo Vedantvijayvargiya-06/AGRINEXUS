@@ -27,6 +27,7 @@ import { AgriNexusAssist } from './agrinexusAssist.js';
 function sanitizeText(raw) {
   if (!raw) return '';
   return String(raw)
+    .replace(/postgres(?:ql)?:\/\/[^\s'"]+/gi, '[REDACTED_DB_URL]')
     .replace(/Bearer\s+[A-Za-z0-9\-._~+/]+=*/gi, 'Bearer [REDACTED]')
     .replace(/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, '[REDACTED_JWT]')
     .replace(/(password|secret|token|api_key)\s*[:=]\s*[^\s,;]+/gi, '$1=[REDACTED]')
@@ -63,9 +64,13 @@ export function classifyAndSanitizeError({
   } else if (code === 429) {
     rootCause = 'Rate limit or OTP resend cooldown threshold exceeded.';
     recommendedFix = 'Wait for the cooldown window to expire before retrying.';
-  } else if (cleanMessage.toLowerCase().includes('sqlite') || cleanMessage.toLowerCase().includes('constraint')) {
-    rootCause = 'SQLite persistence or uniqueness/foreign-key constraint failure.';
-    recommendedFix = 'Check entity uniqueness constraints and database WAL write permissions.';
+  } else if (
+    cleanMessage.toLowerCase().includes('sqlite') ||
+    cleanMessage.toLowerCase().includes('postgres') ||
+    cleanMessage.toLowerCase().includes('constraint')
+  ) {
+    rootCause = 'Database persistence or uniqueness/foreign-key constraint failure.';
+    recommendedFix = 'Check entity uniqueness constraints and database connection configuration.';
   }
 
   return {
@@ -81,8 +86,8 @@ export function classifyAndSanitizeError({
   };
 }
 
-export function getIntegrationReadiness() {
-  const dbStatus = getDatabaseStatus();
+export async function getIntegrationReadiness() {
+  const dbStatus = await getDatabaseStatus();
   const hasGemini = Boolean((process.env.GEMINI_API_KEY || '').trim());
   const hasDataGov = Boolean((process.env.DATA_GOV_API_KEY || '').trim());
   const hasSms = Boolean((process.env.SMS_PROVIDER_API_KEY || '').trim());
@@ -93,7 +98,10 @@ export function getIntegrationReadiness() {
   return [
     {
       id: 'sqlite',
-      name: 'SQLite Persistent Database',
+      name:
+        dbStatus.engine_type === 'postgresql'
+          ? 'Cloud PostgreSQL Database (Free Tier)'
+          : 'Primary Persistent Database (PostgreSQL / SQLite)',
       status: dbStatus.connected && dbStatus.integrity === 'ok' ? 'operational' : 'degraded',
       configured: true,
       detail: `${dbStatus.engine} • Integrity: ${dbStatus.integrity} • Latency: ${dbStatus.query_latency_ms} ms`
@@ -121,7 +129,7 @@ export function getIntegrationReadiness() {
       configured: hasDataGov,
       detail: hasDataGov
         ? 'API key present in environment'
-        : 'Not configured — running on local Demo Feed & FPO Overrides'
+        : 'Not configured — running on FPO Overrides / live sync key required'
     },
     {
       id: 'sms_gateway',
@@ -143,17 +151,21 @@ export function getIntegrationReadiness() {
     },
     {
       id: 'weather_api',
-      name: 'Live Weather Telemetry (Open-Meteo)',
-      status: 'not_integrated',
-      configured: false,
-      detail: 'Manual ambient temperature slider & crop defaults used'
+      name: 'Live Weather Telemetry (Open-Meteo + wttr.in)',
+      status: 'operational',
+      configured: true,
+      detail: 'Real-time ambient temperature sync active when GPS or locality is selected'
     }
   ];
 }
 
-export function getDiagnosticsOverview({ errorLogs = [], diagnosticRuns = [] } = {}) {
-  const dbStatus = getDatabaseStatus();
-  const counts = getSystemCounts();
+export async function getDiagnosticsOverview({ errorLogs = [], diagnosticRuns = [] } = {}) {
+  const [dbStatus, counts, needsAdminSetup, integrations] = await Promise.all([
+    getDatabaseStatus(),
+    getSystemCounts(),
+    adminNeedsSetup(),
+    getIntegrationReadiness()
+  ]);
   const mem = process.memoryUsage();
 
   return {
@@ -174,20 +186,20 @@ export function getDiagnosticsOverview({ errorLogs = [], diagnosticRuns = [] } =
       jwt_secret_configured: Boolean(JWT_SECRET_KEY),
       jwt_secret_strong: Boolean(JWT_SECRET_KEY && JWT_SECRET_KEY.length >= 32),
       cors_origins_count: CORS_ALLOWED_ORIGINS.length,
-      admin_claimed: !adminNeedsSetup(),
+      admin_claimed: !needsAdminSetup,
       rate_limiting_active: true,
       password_hashing: 'PBKDF2-HMAC-SHA256 (100,000 iterations)'
     },
-    integrations: getIntegrationReadiness(),
+    integrations,
     error_logs: errorLogs,
     diagnostic_runs: diagnosticRuns
   };
 }
 
-function executeTimedCheck(id, category, name, fn) {
+async function executeTimedCheck(id, category, name, fn) {
   const start = performance.now();
   try {
-    const outcome = fn();
+    const outcome = await fn();
     const durationMs = Math.round((performance.now() - start) * 100) / 100;
     return {
       id,
@@ -210,7 +222,7 @@ function executeTimedCheck(id, category, name, fn) {
   }
 }
 
-export function runDiagnosticSuite(scope = 'full') {
+export async function runDiagnosticSuite(scope = 'full') {
   const validScopes = new Set(['full', 'database', 'auth_security', 'engines', 'integrations']);
   const normalizedScope = validScopes.has(scope) ? scope : 'full';
   const suiteStart = performance.now();
@@ -220,23 +232,23 @@ export function runDiagnosticSuite(scope = 'full') {
 
   if (include('database')) {
     checks.push(
-      executeTimedCheck('db_integrity', 'database', 'Production SQLite Integrity & WAL Mode', () => {
-        const db = getDatabaseStatus();
+      await executeTimedCheck('db_integrity', 'database', 'Primary Persistent Database Integrity Check', async () => {
+        const db = await getDatabaseStatus();
         if (!db.connected || db.integrity !== 'ok') {
-          throw new Error(`SQLite integrity check returned '${db.integrity}'`);
+          throw new Error(`Database integrity check returned '${db.integrity}'`);
         }
-        if (!db.foreign_keys_enabled) {
+        if (db.engine_type === 'sqlite' && !db.foreign_keys_enabled) {
           throw new Error('PRAGMA foreign_keys is disabled');
         }
         return {
           status: 'pass',
-          detail: `Integrity=${db.integrity}, Journal=${db.journal_mode}, FK=ON, Latency=${db.query_latency_ms}ms`
+          detail: `Engine=${db.engine}, Integrity=${db.integrity}, Mode=${db.journal_mode}, FK=ON, Latency=${db.query_latency_ms}ms`
         };
       })
     );
 
     checks.push(
-      executeTimedCheck('db_isolated_crud', 'database', 'Isolated In-Memory SQLite CRUD & FK Cascade', () => {
+      await executeTimedCheck('db_isolated_crud', 'database', 'Isolated In-Memory Relational CRUD & FK Cascade', () => {
         const memDb = new DatabaseSync(':memory:');
         try {
           memDb.exec('PRAGMA foreign_keys = ON;');
@@ -276,7 +288,7 @@ export function runDiagnosticSuite(scope = 'full') {
 
   if (include('auth_security')) {
     checks.push(
-      executeTimedCheck('auth_pbkdf2', 'auth_security', 'PBKDF2-SHA256 Password Hashing & Verification', () => {
+      await executeTimedCheck('auth_pbkdf2', 'auth_security', 'PBKDF2-SHA256 Password Hashing & Verification', () => {
         const sample = `DiagTest#${crypto.randomBytes(6).toString('hex')}`;
         const hashed = hashPassword(sample);
         if (!verifyPassword(sample, hashed)) {
@@ -293,7 +305,7 @@ export function runDiagnosticSuite(scope = 'full') {
     );
 
     checks.push(
-      executeTimedCheck('auth_jwt', 'auth_security', 'JWT HS256 Signing & Tamper Rejection', () => {
+      await executeTimedCheck('auth_jwt', 'auth_security', 'JWT HS256 Signing & Tamper Rejection', () => {
         const token = createAccessToken(9999, 'farmer');
         const decoded = decodeAccessToken(token);
         if (decoded.sub !== '9999' || decoded.role !== 'farmer') {
@@ -324,10 +336,10 @@ export function runDiagnosticSuite(scope = 'full') {
     );
 
     checks.push(
-      executeTimedCheck('auth_posture', 'auth_security', 'Runtime Security Configuration Posture', () => {
+      await executeTimedCheck('auth_posture', 'auth_security', 'Runtime Security Configuration Posture', async () => {
         const notes = [];
         if (DEMO_MODE) notes.push('DEMO_MODE=true');
-        if (adminNeedsSetup()) notes.push('initial admin password unclaimed');
+        if (await adminNeedsSetup()) notes.push('initial admin password unclaimed');
         if (CORS_ALLOWED_ORIGINS.length === 0) {
           throw new Error('CORS_ALLOWED_ORIGINS allowlist is empty');
         }
@@ -347,7 +359,7 @@ export function runDiagnosticSuite(scope = 'full') {
 
   if (include('engines')) {
     checks.push(
-      executeTimedCheck('engine_q10', 'engines', 'Q10 Kinetic Digital Twin Calculations', () => {
+      await executeTimedCheck('engine_q10', 'engines', 'Q10 Kinetic Digital Twin Calculations', () => {
         const f20 = DecayEngine.computeTemperatureFactor(20);
         const f30 = DecayEngine.computeTemperatureFactor(30);
         const f10 = DecayEngine.computeTemperatureFactor(10);
@@ -363,7 +375,7 @@ export function runDiagnosticSuite(scope = 'full') {
     );
 
     checks.push(
-      executeTimedCheck('engine_decision', 'engines', '4-Pathway Decision Optimization Invariants', () => {
+      await executeTimedCheck('engine_decision', 'engines', '4-Pathway Decision Optimization Invariants', () => {
         const resA = DecisionEngine.evaluateBatchDecision({
           crop: 'Tomato',
           quantityKg: 1200,
@@ -402,7 +414,7 @@ export function runDiagnosticSuite(scope = 'full') {
     );
 
     checks.push(
-      executeTimedCheck('engine_cluster_reports', 'engines', 'Cluster Freight Pooling & Reporting Math', () => {
+      await executeTimedCheck('engine_cluster_reports', 'engines', 'Cluster Freight Pooling & Reporting Math', () => {
         const clusterSummary = ClusterOptimizer.evaluateClusterFreightSavings(
           [
             { id: 1, batch_code: 'DIAG-1', farmer_id: 1, farmer_name: 'A', quantity_kg: 1200 },
@@ -425,7 +437,7 @@ export function runDiagnosticSuite(scope = 'full') {
     );
 
     checks.push(
-      executeTimedCheck('engine_assist', 'engines', 'AgriNexus Assist Bilingual & Out-of-Scope Guardrails', () => {
+      await executeTimedCheck('engine_assist', 'engines', 'AgriNexus Assist Bilingual & Out-of-Scope Guardrails', () => {
         const oos = AgriNexusAssist.answerQuery({
           query: 'Who won the cricket match yesterday?',
           userLang: 'en'
@@ -465,8 +477,8 @@ export function runDiagnosticSuite(scope = 'full') {
 
   if (include('integrations')) {
     checks.push(
-      executeTimedCheck('ext_integrations', 'integrations', 'External APIs & Gateway Configuration Audit', () => {
-        const readiness = getIntegrationReadiness();
+      await executeTimedCheck('ext_integrations', 'integrations', 'External APIs & Gateway Configuration Audit', async () => {
+        const readiness = await getIntegrationReadiness();
         const unconfigured = readiness.filter((i) => !i.configured).map((i) => i.name);
         if (unconfigured.length > 0) {
           return {

@@ -254,6 +254,10 @@ async function runE2ETests() {
           check(`15b. Admin navbar buttons zero overlap at ${navVp.width}px`, !navOverlap, navOverlap || '');
         }
 
+        await adminPage.waitForSelector('text=Database Architecture & Login Audit', { timeout: 10000 });
+        await adminPage.waitForSelector('text=14 relational tables', { timeout: 10000 });
+        check('15c. Admin Console renders 14-table Database Architecture explorer', true);
+
         await adminPage.getByRole('button', { name: /Diagnostics/i }).first().click();
         await adminPage.waitForSelector('text=System Health & Live Diagnostics', { timeout: 10000 });
         check('16. Admin System Health & Diagnostics screen renders real metrics & integration matrix', true);
@@ -288,7 +292,7 @@ async function runE2ETests() {
         await adminPage.close();
       } finally {
         await new Promise((resolve) => adminServer.close(resolve));
-        closeStore();
+        await closeStore();
         cleanupDbFiles(tempDb);
       }
 
@@ -402,7 +406,7 @@ async function runE2ETests() {
           process.env.DEMO_OTP_DISPLAY_ENABLED = prevDemoOtpFlag;
         }
         await new Promise((resolve) => demoServer.close(resolve));
-        closeStore();
+        await closeStore();
         cleanupDbFiles(demoDb);
       }
     }

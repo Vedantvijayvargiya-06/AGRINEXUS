@@ -8,7 +8,8 @@ import {
   updateUserAuthState,
   updateUserPassword,
   adminNeedsSetup,
-  claimInitialAdminPassword
+  claimInitialAdminPassword,
+  recordLoginEvent
 } from '../store.js';
 import {
   DEMO_MODE,
@@ -66,10 +67,24 @@ function formatUser(user) {
     phone: user.phone,
     email: user.email,
     role: user.role,
+    auth_provider: user.auth_provider || 'password',
     fpo_id: user.fpo_id,
     locality: user.locality,
-    language_preference: user.language_preference
+    language_preference: user.language_preference,
+    last_login_at: user.last_login_at ? new Date(user.last_login_at).toISOString() : null
   };
+}
+
+async function recordSafeLogin(req, payload) {
+  try {
+    await recordLoginEvent({
+      ...payload,
+      ip_address: req.ip || null,
+      user_agent: req.get('user-agent') || null
+    });
+  } catch (err) {
+    console.error('[AgriNexus Login Audit Warning]', err?.message || err);
+  }
 }
 
 function getAuthSessionCookieOptions(req) {
@@ -126,19 +141,24 @@ function validateNameInput(name) {
   return cleaned;
 }
 
-router.get('/admin-setup-status', (req, res) => {
-  res.json({
-    needs_setup: adminNeedsSetup(),
-    demo_mode: DEMO_MODE && !IS_PRODUCTION
-  });
+router.get('/admin-setup-status', async (req, res, next) => {
+  try {
+    const needsSetup = await adminNeedsSetup();
+    res.json({
+      needs_setup: needsSetup,
+      demo_mode: DEMO_MODE && !IS_PRODUCTION
+    });
+  } catch (err) {
+    next(err);
+  }
 });
 
-router.post('/admin-setup', (req, res, next) => {
+router.post('/admin-setup', async (req, res, next) => {
   try {
     const clientIp = req.ip || 'unknown';
     checkRateLimit(`admin_setup:${clientIp}`, RATE_LIMIT_AUTH_PER_MINUTE, 60);
 
-    if (!adminNeedsSetup()) {
+    if (!(await adminNeedsSetup())) {
       throw new HttpError(
         409,
         'Initial administrator password is already configured. Sign in using Email & Password.'
@@ -147,25 +167,34 @@ router.post('/admin-setup', (req, res, next) => {
 
     const { password } = req.body || {};
     const validPassword = validatePasswordInput(password);
-    const claimedAdmin = claimInitialAdminPassword(hashPassword(validPassword));
+    const claimedAdmin = await claimInitialAdminPassword(hashPassword(validPassword));
     if (!claimedAdmin) {
       throw new HttpError(409, 'Administrator account has already been claimed.');
     }
 
-    const accessToken = createAccessToken(claimedAdmin.id, claimedAdmin.role);
+    await recordSafeLogin(req, {
+      user_id: claimedAdmin.id,
+      auth_method: 'admin_setup',
+      identifier: claimedAdmin.email || claimedAdmin.phone,
+      role: claimedAdmin.role,
+      status: 'success'
+    });
+
+    const refreshedAdmin = (await getUserById(claimedAdmin.id)) || claimedAdmin;
+    const accessToken = createAccessToken(refreshedAdmin.id, refreshedAdmin.role);
     setAuthSessionCookie(req, res, accessToken);
     return res.json({
       message: 'Initial administrator password configured successfully.',
       access_token: accessToken,
       token_type: 'bearer',
-      user: formatUser(claimedAdmin)
+      user: formatUser(refreshedAdmin)
     });
   } catch (err) {
     next(err);
   }
 });
 
-router.post('/request-otp', (req, res, next) => {
+router.post('/request-otp', async (req, res, next) => {
   try {
     const cleanPhone = normalizePhone(req.body?.phone);
     if (!cleanPhone) throw new HttpError(400, 'Phone number is required');
@@ -177,15 +206,16 @@ router.post('/request-otp', (req, res, next) => {
     const isPredefinedDemo = DEMO_OTP_PHONES.has(cleanPhone);
     const demoInlineActive = isPredefinedDemo && isDemoOtpDisplayEnabled();
 
-    let user = getUserByPhone(cleanPhone);
+    let user = await getUserByPhone(cleanPhone);
     if (!user) {
       if (DEMO_MODE && !IS_PRODUCTION && !demoInlineActive) {
-        user = createUser({
+        user = await createUser({
           name: `Farmer ${cleanPhone.slice(-4)}`,
           phone: cleanPhone,
           email: null,
           password_hash: null,
           role: 'farmer',
+          auth_provider: 'otp',
           locality: 'Kolar, Karnataka',
           fpo_id: 'FPO-KOLAR-01',
           language_preference: 'hi',
@@ -221,7 +251,7 @@ router.post('/request-otp', (req, res, next) => {
       );
     }
 
-    const { otpCode } = generateOtp(cleanPhone);
+    const { otpCode } = await generateOtp(cleanPhone);
     const deliveryResult = deliverOtp(cleanPhone, otpCode, { isPredefinedDemo });
 
     return res.json({
@@ -239,7 +269,7 @@ router.post('/request-otp', (req, res, next) => {
   }
 });
 
-router.post('/login-otp', (req, res, next) => {
+router.post('/login-otp', async (req, res, next) => {
   try {
     const cleanPhone = normalizePhone(req.body?.phone);
     if (!cleanPhone) throw new HttpError(400, 'Phone number is required');
@@ -252,8 +282,16 @@ router.post('/login-otp', (req, res, next) => {
     checkRateLimit(`otp_verify:${clientIp}`, 15, 60);
     checkRateLimit(`otp_verify:${cleanPhone}`, 10, 60);
 
-    const user = getUserByPhone(cleanPhone);
+    const user = await getUserByPhone(cleanPhone);
     if (!user) {
+      await recordSafeLogin(req, {
+        user_id: null,
+        auth_method: 'otp',
+        identifier: cleanPhone,
+        role: null,
+        status: 'failed',
+        failure_reason: 'Unregistered phone number'
+      });
       throw new HttpError(401, 'Invalid phone number or OTP');
     }
     if (!user.is_approved) {
@@ -270,33 +308,50 @@ router.post('/login-otp', (req, res, next) => {
     }
 
     try {
-      verifyOtp(cleanPhone, otp);
+      await verifyOtp(cleanPhone, otp);
     } catch (err) {
       if (err.status === 401) {
         const nextFailed = (user.failed_attempts || 0) + 1;
         if (nextFailed >= 5) {
-          updateUserAuthState(user.id, 0, new Date(now.getTime() + 15 * 60000));
+          await updateUserAuthState(user.id, 0, new Date(now.getTime() + 15 * 60000));
         } else {
-          updateUserAuthState(user.id, nextFailed, null);
+          await updateUserAuthState(user.id, nextFailed, null);
         }
       }
+      await recordSafeLogin(req, {
+        user_id: user.id,
+        auth_method: 'otp',
+        identifier: cleanPhone,
+        role: user.role,
+        status: 'failed',
+        failure_reason: err.message || 'OTP verification failed'
+      });
       throw err;
     }
 
-    updateUserAuthState(user.id, 0, null);
-    const accessToken = createAccessToken(user.id, user.role);
+    await updateUserAuthState(user.id, 0, null);
+    await recordSafeLogin(req, {
+      user_id: user.id,
+      auth_method: 'otp',
+      identifier: cleanPhone,
+      role: user.role,
+      status: 'success'
+    });
+
+    const refreshedUser = (await getUserById(user.id)) || user;
+    const accessToken = createAccessToken(refreshedUser.id, refreshedUser.role);
     setAuthSessionCookie(req, res, accessToken);
     return res.json({
       access_token: accessToken,
       token_type: 'bearer',
-      user: formatUser(user)
+      user: formatUser(refreshedUser)
     });
   } catch (err) {
     next(err);
   }
 });
 
-router.post('/login-password', (req, res, next) => {
+router.post('/login-password', async (req, res, next) => {
   try {
     const cleanEmail = normalizeEmail(req.body?.email);
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
@@ -307,10 +362,18 @@ router.post('/login-password', (req, res, next) => {
     const clientIp = req.ip || 'unknown';
     checkRateLimit(`password_login:${clientIp}`, RATE_LIMIT_AUTH_PER_MINUTE, 60);
 
-    const user = getUserByEmail(cleanEmail);
+    const user = await getUserByEmail(cleanEmail);
     const now = new Date();
 
     if (!user) {
+      await recordSafeLogin(req, {
+        user_id: null,
+        auth_method: 'password',
+        identifier: cleanEmail,
+        role: null,
+        status: 'failed',
+        failure_reason: 'Unknown email address'
+      });
       throw new HttpError(401, 'Invalid email or password');
     }
 
@@ -327,6 +390,14 @@ router.post('/login-password', (req, res, next) => {
     }
 
     if (!user.password_hash) {
+      await recordSafeLogin(req, {
+        user_id: user.id,
+        auth_method: 'password',
+        identifier: cleanEmail,
+        role: user.role,
+        status: 'failed',
+        failure_reason: 'Password not configured'
+      });
       throw new HttpError(
         401,
         'No password configured for this account. Complete administrator setup or authenticate via OTP.'
@@ -336,37 +407,54 @@ router.post('/login-password', (req, res, next) => {
     if (!verifyPassword(password, user.password_hash)) {
       const nextFailed = (user.failed_attempts || 0) + 1;
       if (nextFailed >= 5) {
-        updateUserAuthState(user.id, 0, new Date(now.getTime() + 15 * 60000));
+        await updateUserAuthState(user.id, 0, new Date(now.getTime() + 15 * 60000));
       } else {
-        updateUserAuthState(user.id, nextFailed, null);
+        await updateUserAuthState(user.id, nextFailed, null);
       }
+      await recordSafeLogin(req, {
+        user_id: user.id,
+        auth_method: 'password',
+        identifier: cleanEmail,
+        role: user.role,
+        status: 'failed',
+        failure_reason: 'Invalid password'
+      });
       throw new HttpError(401, 'Invalid email or password');
     }
 
-    updateUserAuthState(user.id, 0, null);
-    const accessToken = createAccessToken(user.id, user.role);
+    await updateUserAuthState(user.id, 0, null);
+    await recordSafeLogin(req, {
+      user_id: user.id,
+      auth_method: 'password',
+      identifier: cleanEmail,
+      role: user.role,
+      status: 'success'
+    });
+
+    const refreshedUser = (await getUserById(user.id)) || user;
+    const accessToken = createAccessToken(refreshedUser.id, refreshedUser.role);
     setAuthSessionCookie(req, res, accessToken);
     return res.json({
       access_token: accessToken,
       token_type: 'bearer',
-      user: formatUser(user)
+      user: formatUser(refreshedUser)
     });
   } catch (err) {
     next(err);
   }
 });
 
-router.post('/set-password', requireAuth, (req, res, next) => {
+router.post('/set-password', requireAuth, async (req, res, next) => {
   try {
     const validPassword = validatePasswordInput(req.body?.password);
-    updateUserPassword(req.currentUser.id, hashPassword(validPassword));
+    await updateUserPassword(req.currentUser.id, hashPassword(validPassword));
     return res.json({ message: 'Password updated successfully.' });
   } catch (err) {
     next(err);
   }
 });
 
-router.post('/setup-password-with-otp', (req, res, next) => {
+router.post('/setup-password-with-otp', async (req, res, next) => {
   try {
     const clientIp = req.ip || 'unknown';
     checkRateLimit(`otp_setup_pw:${clientIp}`, RATE_LIMIT_AUTH_PER_MINUTE, 60);
@@ -377,7 +465,7 @@ router.post('/setup-password-with-otp', (req, res, next) => {
     if (!/^\d{6}$/.test(otp)) throw new HttpError(400, 'OTP must be a 6-digit code');
     const validPassword = validatePasswordInput(req.body?.new_password);
 
-    const user = getUserByPhone(cleanPhone);
+    const user = await getUserByPhone(cleanPhone);
     if (!user) throw new HttpError(404, 'User not found');
     if (!user.is_approved) {
       throw new HttpError(403, 'Account is pending administrator approval');
@@ -393,33 +481,49 @@ router.post('/setup-password-with-otp', (req, res, next) => {
     }
 
     try {
-      verifyOtp(cleanPhone, otp);
+      await verifyOtp(cleanPhone, otp);
     } catch (err) {
       const nextFailed = (user.failed_attempts || 0) + 1;
       if (nextFailed >= 5) {
-        updateUserAuthState(user.id, 0, new Date(now.getTime() + 15 * 60000));
+        await updateUserAuthState(user.id, 0, new Date(now.getTime() + 15 * 60000));
       } else {
-        updateUserAuthState(user.id, nextFailed, null);
+        await updateUserAuthState(user.id, nextFailed, null);
       }
+      await recordSafeLogin(req, {
+        user_id: user.id,
+        auth_method: 'otp_password_reset',
+        identifier: cleanPhone,
+        role: user.role,
+        status: 'failed',
+        failure_reason: err.message || 'OTP verification failed'
+      });
       throw err;
     }
 
-    updateUserPassword(user.id, hashPassword(validPassword));
+    await updateUserPassword(user.id, hashPassword(validPassword));
+    await recordSafeLogin(req, {
+      user_id: user.id,
+      auth_method: 'otp_password_reset',
+      identifier: cleanPhone,
+      role: user.role,
+      status: 'success'
+    });
 
-    const accessToken = createAccessToken(user.id, user.role);
+    const refreshedUser = (await getUserById(user.id)) || user;
+    const accessToken = createAccessToken(refreshedUser.id, refreshedUser.role);
     setAuthSessionCookie(req, res, accessToken);
     return res.json({
       message: 'Password configured successfully. Signed in.',
       access_token: accessToken,
       token_type: 'bearer',
-      user: formatUser(user)
+      user: formatUser(refreshedUser)
     });
   } catch (err) {
     next(err);
   }
 });
 
-router.post('/demo-switch', (req, res, next) => {
+router.post('/demo-switch', async (req, res, next) => {
   try {
     if (IS_PRODUCTION || !DEMO_MODE) {
       throw new HttpError(
@@ -431,19 +535,26 @@ router.post('/demo-switch', (req, res, next) => {
     if (!Number.isInteger(targetId) || targetId <= 0) {
       throw new HttpError(400, 'Valid user_id is required');
     }
-    const user = getUserById(targetId);
+    const user = await getUserById(targetId);
     if (!user) throw new HttpError(404, 'User not found');
     if (!user.is_approved) {
       throw new HttpError(403, 'Account is pending administrator approval');
     }
 
-    // Never allow unauthenticated switching into privileged administrator accounts
     if (user.role === 'admin' || user.role === 'fpo_admin') {
       throw new HttpError(
         403,
         'Administrator and FPO administrator accounts require verified credential authentication.'
       );
     }
+
+    await recordSafeLogin(req, {
+      user_id: user.id,
+      auth_method: 'demo_switch',
+      identifier: user.email || user.phone || user.name,
+      role: user.role,
+      status: 'success'
+    });
 
     const accessToken = createAccessToken(user.id, user.role);
     setAuthSessionCookie(req, res, accessToken);
@@ -457,7 +568,7 @@ router.post('/demo-switch', (req, res, next) => {
   }
 });
 
-router.post('/signup', (req, res, next) => {
+router.post('/signup', async (req, res, next) => {
   try {
     const body = req.body || {};
     const clientIp = req.ip || 'unknown';
@@ -481,10 +592,10 @@ router.post('/signup', (req, res, next) => {
 
     const validPassword = validatePasswordInput(body.password);
 
-    if (cleanPhone && getUserByPhone(cleanPhone)) {
+    if (cleanPhone && (await getUserByPhone(cleanPhone))) {
       throw new HttpError(400, 'Phone number already registered');
     }
-    if (cleanEmail && getUserByEmail(cleanEmail)) {
+    if (cleanEmail && (await getUserByEmail(cleanEmail))) {
       throw new HttpError(400, 'Email already registered');
     }
 
@@ -492,32 +603,42 @@ router.post('/signup', (req, res, next) => {
     const fpoId = String(body.fpo_id || 'FPO-KOLAR-01').trim().slice(0, 60) || 'FPO-KOLAR-01';
     const langPref = body.language_preference === 'hi' ? 'hi' : 'en';
 
-    const newUser = createUser({
+    const newUser = await createUser({
       name: cleanName,
       phone: cleanPhone,
       email: cleanEmail,
       password_hash: hashPassword(validPassword),
       role: requestedRole,
+      auth_provider: 'password',
       fpo_id: fpoId,
       locality,
       language_preference: langPref,
       is_approved: true
     });
 
-    const accessToken = createAccessToken(newUser.id, newUser.role);
+    await recordSafeLogin(req, {
+      user_id: newUser.id,
+      auth_method: 'signup',
+      identifier: newUser.email || newUser.phone,
+      role: newUser.role,
+      status: 'success'
+    });
+
+    const refreshedUser = (await getUserById(newUser.id)) || newUser;
+    const accessToken = createAccessToken(refreshedUser.id, refreshedUser.role);
     setAuthSessionCookie(req, res, accessToken);
     return res.status(201).json({
       message: 'User registered successfully',
       access_token: accessToken,
       token_type: 'bearer',
-      user: formatUser(newUser)
+      user: formatUser(refreshedUser)
     });
   } catch (err) {
     next(err);
   }
 });
 
-router.post('/admin/create-user', requireRole('admin'), (req, res, next) => {
+router.post('/admin/create-user', requireRole('admin'), async (req, res, next) => {
   try {
     const body = req.body || {};
     const cleanName = validateNameInput(body.name);
@@ -535,19 +656,20 @@ router.post('/admin/create-user', requireRole('admin'), (req, res, next) => {
 
     const validPassword = validatePasswordInput(body.password);
 
-    if (cleanPhone && getUserByPhone(cleanPhone)) {
+    if (cleanPhone && (await getUserByPhone(cleanPhone))) {
       throw new HttpError(400, 'Phone number already registered');
     }
-    if (cleanEmail && getUserByEmail(cleanEmail)) {
+    if (cleanEmail && (await getUserByEmail(cleanEmail))) {
       throw new HttpError(400, 'Email already registered');
     }
 
-    const newUser = createUser({
+    const newUser = await createUser({
       name: cleanName,
       phone: cleanPhone,
       email: cleanEmail,
       password_hash: hashPassword(validPassword),
       role: requestedRole,
+      auth_provider: 'password',
       fpo_id: String(body.fpo_id || 'FPO-KOLAR-01').trim().slice(0, 60),
       locality: String(body.locality || 'Kolar, Karnataka').trim().slice(0, 120),
       language_preference: body.language_preference === 'hi' ? 'hi' : 'en',
@@ -563,19 +685,26 @@ router.post('/admin/create-user', requireRole('admin'), (req, res, next) => {
   }
 });
 
-router.get('/users', requireRole('admin', 'fpo_admin'), (req, res) => {
-  res.json(
-    listUsers().map((u) => ({
-      id: u.id,
-      name: u.name,
-      phone: u.phone,
-      email: u.email,
-      role: u.role,
-      locality: u.locality,
-      fpo_id: u.fpo_id,
-      is_approved: u.is_approved
-    }))
-  );
+router.get('/users', requireRole('admin', 'fpo_admin'), async (req, res, next) => {
+  try {
+    const users = await listUsers();
+    res.json(
+      users.map((u) => ({
+        id: u.id,
+        name: u.name,
+        phone: u.phone,
+        email: u.email,
+        role: u.role,
+        auth_provider: u.auth_provider || 'password',
+        locality: u.locality,
+        fpo_id: u.fpo_id,
+        is_approved: u.is_approved,
+        last_login_at: u.last_login_at ? new Date(u.last_login_at).toISOString() : null
+      }))
+    );
+  } catch (err) {
+    next(err);
+  }
 });
 
 router.get('/google/status', (req, res) => {
@@ -729,14 +858,15 @@ router.get(['/google/callback', '/google/callback/'], async (req, res) => {
       .trim()
       .slice(0, 120);
 
-    let user = getUserByEmail(cleanEmail);
+    let user = await getUserByEmail(cleanEmail);
     if (!user) {
-      user = createUser({
+      user = await createUser({
         name: displayName.length >= 2 ? displayName : 'AgriNexus Farmer',
         phone: null,
         email: cleanEmail,
         password_hash: null,
         role: 'farmer',
+        auth_provider: 'google',
         fpo_id: 'FPO-KOLAR-01',
         locality: 'Kolar, Karnataka',
         language_preference: 'en',
@@ -762,7 +892,7 @@ router.get(['/google/callback', '/google/callback/'], async (req, res) => {
             )
           );
       }
-      updateUserAuthState(user.id, 0, null);
+      await updateUserAuthState(user.id, 0, null);
     }
 
     const ticketId = createSessionTicket(user.id);
@@ -777,7 +907,6 @@ router.get(['/google/callback', '/google/callback/'], async (req, res) => {
     return res.status(200).type('html').send(renderOAuthCallbackHtml(true));
   } catch (err) {
     console.error('[AgriNexus Google OAuth Callback Error]', err?.message || err);
-    // Avoid 502/503/504 in callback responses
     return res
       .status(500)
       .type('html')
@@ -785,7 +914,7 @@ router.get(['/google/callback', '/google/callback/'], async (req, res) => {
   }
 });
 
-router.post('/google/session', (req, res, next) => {
+router.post('/google/session', async (req, res, next) => {
   try {
     if (!isAllowedRequestOrigin(req.headers.origin)) {
       throw new HttpError(403, 'Forbidden request origin.');
@@ -807,7 +936,7 @@ router.post('/google/session', (req, res, next) => {
       throw new HttpError(401, 'No pending Google sign-in session found.');
     }
 
-    const user = getUserById(userId);
+    const user = await getUserById(userId);
     if (!user) {
       throw new HttpError(401, 'User account not found.');
     }
@@ -824,19 +953,28 @@ router.post('/google/session', (req, res, next) => {
       );
     }
 
-    const accessToken = createAccessToken(user.id, user.role);
+    await recordSafeLogin(req, {
+      user_id: user.id,
+      auth_method: 'google',
+      identifier: user.email || user.phone || user.name,
+      role: user.role,
+      status: 'success'
+    });
+
+    const refreshedUser = (await getUserById(user.id)) || user;
+    const accessToken = createAccessToken(refreshedUser.id, refreshedUser.role);
     setAuthSessionCookie(req, res, accessToken);
     return res.json({
       access_token: accessToken,
       token_type: 'bearer',
-      user: formatUser(user)
+      user: formatUser(refreshedUser)
     });
   } catch (err) {
     next(err);
   }
 });
 
-router.get('/session', (req, res) => {
+router.get('/session', async (req, res) => {
   const token = extractRequestAuthToken(req);
   if (!token) {
     return res.json({ authenticated: false, user: null });
@@ -844,7 +982,7 @@ router.get('/session', (req, res) => {
   try {
     const payload = decodeAccessToken(token);
     const userId = parseInt(payload.sub || '0', 10);
-    const user = Number.isInteger(userId) && userId > 0 ? getUserById(userId) : null;
+    const user = Number.isInteger(userId) && userId > 0 ? await getUserById(userId) : null;
     const now = new Date();
     if (!user || !user.is_approved || (user.locked_until && user.locked_until > now)) {
       clearAuthSessionCookie(req, res);
@@ -876,4 +1014,3 @@ router.get('/me', requireAuth, (req, res) => {
 });
 
 export default router;
-

@@ -77,6 +77,8 @@ export const DATABASE_PATH = (process.env.DATABASE_PATH || '').trim()
   ? path.resolve(process.env.DATABASE_PATH.trim())
   : path.resolve(__dirname, '..', 'data', 'agrinexus.db');
 
+export const DATABASE_URL = (process.env.DATABASE_URL || '').trim();
+
 export const CORS_ALLOWED_ORIGINS = (
   process.env.CORS_ALLOWED_ORIGINS || 'http://localhost:3000,http://127.0.0.1:3000'
 )
@@ -92,4 +94,5 @@ export const RATE_LIMIT_API_PER_MINUTE = Math.max(
   1,
   parseInt(process.env.RATE_LIMIT_API_PER_MINUTE || '60', 10) || 60
 );
-export const PORT = parseInt(process.env.PORT || '3000', 10) || 3000;
+const rawPort = parseInt(process.env.PORT || '3000', 10) || 3000;
+export const PORT = !IS_PRODUCTION && rawPort === 8080 ? 3000 : rawPort;

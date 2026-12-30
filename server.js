@@ -25,7 +25,7 @@ import locationRouter from './server/routes/location.js';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 export async function createApp({ dbPath = null, serveFrontend = true } = {}) {
-  initStore(dbPath);
+  await initStore(dbPath);
 
   const app = express();
   app.set('trust proxy', 1);
@@ -97,40 +97,32 @@ export async function createApp({ dbPath = null, serveFrontend = true } = {}) {
 
   // API 404 fallback
   app.use('/api', (req, res) => {
-    try {
-      insertErrorLog(
-        classifyAndSanitizeError({
-          err: { message: `API route not found: ${req.method} ${req.originalUrl}` },
-          req,
-          statusCode: 404,
-          source: 'backend',
-          module: 'api-router'
-        })
-      );
-    } catch {
-      // Never allow telemetry failure to break HTTP response
-    }
+    void insertErrorLog(
+      classifyAndSanitizeError({
+        err: { message: `API route not found: ${req.method} ${req.originalUrl}` },
+        req,
+        statusCode: 404,
+        source: 'backend',
+        module: 'api-router'
+      })
+    ).catch(() => {});
     res.status(404).json({ detail: 'API route not found' });
   });
 
   // Global API Error Handler
   app.use((err, req, res, next) => {
     const recordSafeError = (statusCode, errorObj) => {
-      try {
-        const pathOnly = String(req?.originalUrl || '').split('?')[0];
-        const moduleName = pathOnly.split('/')[2] || 'api';
-        insertErrorLog(
-          classifyAndSanitizeError({
-            err: errorObj,
-            req,
-            statusCode,
-            source: 'backend',
-            module: moduleName
-          })
-        );
-      } catch {
-        // Ignore error-logging failure
-      }
+      const pathOnly = String(req?.originalUrl || '').split('?')[0];
+      const moduleName = pathOnly.split('/')[2] || 'api';
+      void insertErrorLog(
+        classifyAndSanitizeError({
+          err: errorObj,
+          req,
+          statusCode,
+          source: 'backend',
+          module: moduleName
+        })
+      ).catch(() => {});
     };
 
     if (err instanceof HttpError) {

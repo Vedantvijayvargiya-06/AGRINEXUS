@@ -2,14 +2,168 @@ import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import { DatabaseSync } from 'node:sqlite';
-import { ADMIN_BOOTSTRAP_PASSWORD, DATABASE_PATH } from './config.js';
+import { Pool } from 'pg';
+import { ADMIN_BOOTSTRAP_PASSWORD, DATABASE_PATH, DATABASE_URL } from './config.js';
 import { DEFAULT_CROP_PROFILES, DecayEngine } from './services/decayEngine.js';
 import { DecisionEngine } from './services/decisionEngine.js';
 import { ClusterOptimizer } from './services/clusterOptimizer.js';
 import { INITIAL_MANDI_FEED } from './services/marketService.js';
 
 let sqliteDb = null;
+let pgPool = null;
+let activeEngine = 'sqlite'; // 'sqlite' | 'postgresql'
 let activeDbPath = DATABASE_PATH;
+let sqliteTxQueue = Promise.resolve();
+
+export const SCHEMA_TABLES_META = [
+  {
+    name: 'users',
+    category: 'Authentication & Accounts',
+    description: 'User credentials (PBKDF2 hashes), roles, locality, approval state, lockouts & last login tracking',
+    primary_key: 'id',
+    foreign_keys: []
+  },
+  {
+    name: 'login_history',
+    category: 'Authentication & Accounts',
+    description: 'Audit trail of sign-ins, OTP verifications, Google OAuth & failed attempts (masked PII)',
+    primary_key: 'id',
+    foreign_keys: ['user_id -> users.id']
+  },
+  {
+    name: 'otp_records',
+    category: 'Authentication & Accounts',
+    description: 'Short-lived SHA-256 hashed 6-digit OTP verification codes with attempt limits',
+    primary_key: 'phone',
+    foreign_keys: []
+  },
+  {
+    name: 'batches',
+    category: 'Harvest & Digital Twin',
+    description: 'Registered harvest lots with ambient temp, Q10 quality decay, shelf life & spoilage risk',
+    primary_key: 'id',
+    foreign_keys: ['farmer_id -> users.id', 'cluster_id -> clusters.id']
+  },
+  {
+    name: 'recommendations',
+    category: 'Decision Intelligence',
+    description: 'Four-pathway net realization calculations (Sell, Store, Process, Redirect) & EN/HI rationale',
+    primary_key: 'id',
+    foreign_keys: ['batch_id -> batches.id']
+  },
+  {
+    name: 'outcomes',
+    category: 'Decision Intelligence',
+    description: 'Actual farmer sale outcomes & prediction accuracy feedback loop',
+    primary_key: 'id',
+    foreign_keys: ['batch_id -> batches.id']
+  },
+  {
+    name: 'clusters',
+    category: 'Logistics & Pooling',
+    description: 'FPO pooled freight dispatch groups, vehicle selection & per-kg savings',
+    primary_key: 'id',
+    foreign_keys: ['confirmed_by_id -> users.id']
+  },
+  {
+    name: 'market_prices',
+    category: 'Market Intelligence',
+    description: 'Live Agmarknet mandi rates, FPO overrides & baseline crop price entries',
+    primary_key: 'id',
+    foreign_keys: []
+  },
+  {
+    name: 'crop_constants',
+    category: 'Physics & Economics',
+    description: 'Crop-specific Q10 thermal acceleration, shelf-life hours, cold storage & processing rates',
+    primary_key: 'crop',
+    foreign_keys: []
+  },
+  {
+    name: 'notifications',
+    category: 'Alerts & Advisory',
+    description: 'Spoilage risk warnings, mandi price updates & cluster dispatch notices',
+    primary_key: 'id',
+    foreign_keys: ['user_id -> users.id', 'batch_id -> batches.id']
+  },
+  {
+    name: 'assist_logs',
+    category: 'Alerts & Advisory',
+    description: 'Saved AgriNexus Assist Q&A history grounded in farmer batches and market prices',
+    primary_key: 'id',
+    foreign_keys: ['user_id -> users.id', 'batch_id -> batches.id']
+  },
+  {
+    name: 'escalations',
+    category: 'Alerts & Advisory',
+    description: 'FPO agronomist helpdesk escalation tickets raised for out-of-scope queries',
+    primary_key: 'id',
+    foreign_keys: ['user_id -> users.id', 'batch_id -> batches.id']
+  },
+  {
+    name: 'error_logs',
+    category: 'Operations & Diagnostics',
+    description: 'Sanitized backend & UI error log feed with root cause & resolution status',
+    primary_key: 'id',
+    foreign_keys: []
+  },
+  {
+    name: 'diagnostic_runs',
+    category: 'Operations & Diagnostics',
+    description: 'Automated system verification & integrity suite execution history',
+    primary_key: 'id',
+    foreign_keys: ['triggered_by_user_id -> users.id']
+  }
+];
+
+export function translateSqlForPg(sql) {
+  let index = 0;
+  let inSingleQuote = false;
+  let out = '';
+  for (let i = 0; i < sql.length; i += 1) {
+    const ch = sql[i];
+    if (ch === "'") {
+      if (inSingleQuote && sql[i + 1] === "'") {
+        out += "''";
+        i += 1;
+        continue;
+      }
+      inSingleQuote = !inSingleQuote;
+      out += ch;
+      continue;
+    }
+    if (!inSingleQuote && ch === '?') {
+      index += 1;
+      out += `$${index}`;
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+export function maskAuthIdentifier(raw) {
+  const value = String(raw || '').trim();
+  if (!value) return 'unknown';
+  if (value.includes('@')) {
+    const [local, domain] = value.split('@');
+    if (!domain) return '***';
+    const prefix = local.slice(0, Math.min(2, local.length));
+    return `${prefix}***@${domain}`;
+  }
+  const digits = value.replace(/\D/g, '');
+  if (digits.length >= 6) {
+    return `${digits.slice(0, 2)}******${digits.slice(-2)}`;
+  }
+  return `${value.slice(0, 2)}***`;
+}
+
+function shouldUsePgSsl(connectionString) {
+  const lower = String(connectionString || '').toLowerCase();
+  if (lower.includes('sslmode=disable')) return false;
+  if (lower.includes('localhost') || lower.includes('127.0.0.1')) return false;
+  return true;
+}
 
 function hashPasswordRaw(password) {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -17,28 +171,156 @@ function hashPasswordRaw(password) {
   return `pbkdf2:sha256:100000$${salt}$${key.toString('hex')}`;
 }
 
-function getDb() {
-  if (!sqliteDb) {
-    initStore();
+async function ensureInitialized() {
+  if (!sqliteDb && !pgPool) {
+    await initStore();
   }
-  return sqliteDb;
+}
+
+function makeSqliteTx(conn) {
+  return {
+    engine: 'sqlite',
+    async queryOne(sql, params = []) {
+      return conn.prepare(sql).get(...params) || null;
+    },
+    async queryAll(sql, params = []) {
+      return conn.prepare(sql).all(...params);
+    },
+    async execute(sql, params = []) {
+      const info = conn.prepare(sql).run(...params);
+      return { changes: Number(info.changes || 0) };
+    },
+    async insertAndGetId(sql, params = []) {
+      const info = conn.prepare(sql).run(...params);
+      return Number(info.lastInsertRowid);
+    }
+  };
+}
+
+function makePgTx(client) {
+  return {
+    engine: 'postgresql',
+    async queryOne(sql, params = []) {
+      const res = await client.query(translateSqlForPg(sql), params);
+      return res.rows[0] || null;
+    },
+    async queryAll(sql, params = []) {
+      const res = await client.query(translateSqlForPg(sql), params);
+      return res.rows;
+    },
+    async execute(sql, params = []) {
+      const res = await client.query(translateSqlForPg(sql), params);
+      return { changes: Number(res.rowCount || 0) };
+    },
+    async insertAndGetId(sql, params = []) {
+      const clean = sql.trim().replace(/;$/, '');
+      const withReturning = /\bRETURNING\b/i.test(clean) ? clean : `${clean} RETURNING id`;
+      const res = await client.query(translateSqlForPg(withReturning), params);
+      return Number(res.rows[0]?.id);
+    }
+  };
+}
+
+async function queryOne(sql, params = []) {
+  await ensureInitialized();
+  if (activeEngine === 'postgresql') {
+    const res = await pgPool.query(translateSqlForPg(sql), params);
+    return res.rows[0] || null;
+  }
+  return sqliteDb.prepare(sql).get(...params) || null;
+}
+
+async function queryAll(sql, params = []) {
+  await ensureInitialized();
+  if (activeEngine === 'postgresql') {
+    const res = await pgPool.query(translateSqlForPg(sql), params);
+    return res.rows;
+  }
+  return sqliteDb.prepare(sql).all(...params);
+}
+
+async function execute(sql, params = []) {
+  await ensureInitialized();
+  if (activeEngine === 'postgresql') {
+    const res = await pgPool.query(translateSqlForPg(sql), params);
+    return { changes: Number(res.rowCount || 0) };
+  }
+  const info = sqliteDb.prepare(sql).run(...params);
+  return { changes: Number(info.changes || 0) };
+}
+
+async function insertAndGetId(sql, params = []) {
+  await ensureInitialized();
+  if (activeEngine === 'postgresql') {
+    const clean = sql.trim().replace(/;$/, '');
+    const withReturning = /\bRETURNING\b/i.test(clean) ? clean : `${clean} RETURNING id`;
+    const res = await pgPool.query(translateSqlForPg(withReturning), params);
+    return Number(res.rows[0]?.id);
+  }
+  const info = sqliteDb.prepare(sql).run(...params);
+  return Number(info.lastInsertRowid);
+}
+
+async function withTransaction(fn) {
+  await ensureInitialized();
+  if (activeEngine === 'postgresql') {
+    const client = await pgPool.connect();
+    try {
+      await client.query('BEGIN');
+      const result = await fn(makePgTx(client));
+      await client.query('COMMIT');
+      return result;
+    } catch (err) {
+      try {
+        await client.query('ROLLBACK');
+      } catch {
+        // Ignore rollback failure
+      }
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  // Serialize SQLite transactions to prevent nested BEGIN errors under concurrent async requests
+  const run = async () => {
+    sqliteDb.exec('BEGIN');
+    try {
+      const result = await fn(makeSqliteTx(sqliteDb));
+      sqliteDb.exec('COMMIT');
+      return result;
+    } catch (err) {
+      try {
+        sqliteDb.exec('ROLLBACK');
+      } catch {
+        // Ignore rollback failure
+      }
+      throw err;
+    }
+  };
+  const next = sqliteTxQueue.then(run, run);
+  sqliteTxQueue = next.catch(() => {});
+  return next;
 }
 
 function mapUser(row) {
   if (!row) return null;
   return {
-    id: row.id,
+    id: Number(row.id),
     name: row.name,
     phone: row.phone,
     email: row.email,
     password_hash: row.password_hash,
     role: row.role,
+    auth_provider: row.auth_provider || 'password',
     fpo_id: row.fpo_id,
     locality: row.locality,
     language_preference: row.language_preference,
     is_approved: Boolean(row.is_approved),
-    failed_attempts: row.failed_attempts || 0,
+    failed_attempts: Number(row.failed_attempts || 0),
     locked_until: row.locked_until ? new Date(row.locked_until) : null,
+    last_login_at: row.last_login_at ? new Date(row.last_login_at) : null,
+    last_login_ip: row.last_login_ip || null,
     created_at: new Date(row.created_at)
   };
 }
@@ -46,24 +328,24 @@ function mapUser(row) {
 function mapBatch(row) {
   if (!row) return null;
   return {
-    id: row.id,
+    id: Number(row.id),
     batch_code: row.batch_code,
-    farmer_id: row.farmer_id,
+    farmer_id: Number(row.farmer_id),
     crop: row.crop,
     variety: row.variety,
-    quantity_kg: row.quantity_kg,
+    quantity_kg: Number(row.quantity_kg),
     harvest_time: new Date(row.harvest_time),
     location: row.location,
     locality: row.locality,
-    ambient_temp_c: row.ambient_temp_c,
+    ambient_temp_c: Number(row.ambient_temp_c),
     storage_type: row.storage_type,
-    initial_quality: row.initial_quality,
-    current_quality: row.current_quality,
-    shelf_life_hrs: row.shelf_life_hrs,
-    spoilage_risk: row.spoilage_risk,
+    initial_quality: Number(row.initial_quality),
+    current_quality: Number(row.current_quality),
+    shelf_life_hrs: Number(row.shelf_life_hrs),
+    spoilage_risk: Number(row.spoilage_risk),
     photo_url: row.photo_url,
     status: row.status,
-    cluster_id: row.cluster_id,
+    cluster_id: row.cluster_id !== null && row.cluster_id !== undefined ? Number(row.cluster_id) : null,
     created_at: new Date(row.created_at),
     updated_at: new Date(row.updated_at)
   };
@@ -72,17 +354,17 @@ function mapBatch(row) {
 function mapMarketPrice(row) {
   if (!row) return null;
   return {
-    id: row.id,
+    id: Number(row.id),
     crop: row.crop,
     mandi: row.mandi,
     state: row.state,
-    distance_km: row.distance_km,
-    modal_price_per_kg: row.modal_price_per_kg,
-    min_price_per_kg: row.min_price_per_kg,
-    max_price_per_kg: row.max_price_per_kg,
+    distance_km: Number(row.distance_km),
+    modal_price_per_kg: Number(row.modal_price_per_kg),
+    min_price_per_kg: Number(row.min_price_per_kg),
+    max_price_per_kg: Number(row.max_price_per_kg),
     trend: row.trend,
-    price_change_pct: row.price_change_pct,
-    arrivals_tonnes: row.arrivals_tonnes,
+    price_change_pct: Number(row.price_change_pct),
+    arrivals_tonnes: Number(row.arrivals_tonnes),
     demand_index: row.demand_index,
     is_manual_override: Boolean(row.is_manual_override),
     source_type: row.source_type || 'demo_seed',
@@ -93,19 +375,22 @@ function mapMarketPrice(row) {
 function mapCluster(row) {
   if (!row) return null;
   return {
-    id: row.id,
+    id: Number(row.id),
     cluster_code: row.cluster_code,
     crop: row.crop,
     locality: row.locality,
     destination_mandi: row.destination_mandi,
-    total_quantity_kg: row.total_quantity_kg,
-    individual_transport_cost_per_kg: row.individual_transport_cost_per_kg,
-    pooled_transport_cost_per_kg: row.pooled_transport_cost_per_kg,
-    cost_savings_pct: row.cost_savings_pct,
+    total_quantity_kg: Number(row.total_quantity_kg),
+    individual_transport_cost_per_kg: Number(row.individual_transport_cost_per_kg),
+    pooled_transport_cost_per_kg: Number(row.pooled_transport_cost_per_kg),
+    cost_savings_pct: Number(row.cost_savings_pct),
     vehicle_type: row.vehicle_type,
-    capacity_utilization_pct: row.capacity_utilization_pct,
+    capacity_utilization_pct: Number(row.capacity_utilization_pct),
     status: row.status,
-    confirmed_by_id: row.confirmed_by_id,
+    confirmed_by_id:
+      row.confirmed_by_id !== null && row.confirmed_by_id !== undefined
+        ? Number(row.confirmed_by_id)
+        : null,
     dispatch_date: row.dispatch_date ? new Date(row.dispatch_date) : null,
     created_at: new Date(row.created_at)
   };
@@ -120,18 +405,18 @@ function mapRecommendation(row) {
     breakdown = null;
   }
   return {
-    id: row.id,
-    batch_id: row.batch_id,
+    id: Number(row.id),
+    batch_id: Number(row.batch_id),
     recommended_action: row.recommended_action,
-    net_value_sell: row.net_value_sell,
-    net_value_store: row.net_value_store,
-    net_value_process: row.net_value_process,
-    net_value_redirect: row.net_value_redirect,
-    best_expected_value: row.best_expected_value,
+    net_value_sell: Number(row.net_value_sell),
+    net_value_store: Number(row.net_value_store),
+    net_value_process: Number(row.net_value_process),
+    net_value_redirect: Number(row.net_value_redirect),
+    best_expected_value: Number(row.best_expected_value),
     formula_breakdown: breakdown,
     explanation_en: row.explanation_en,
     explanation_hi: row.explanation_hi,
-    confidence_score: row.confidence_score,
+    confidence_score: Number(row.confidence_score),
     generated_at: new Date(row.generated_at)
   };
 }
@@ -139,9 +424,9 @@ function mapRecommendation(row) {
 function mapNotification(row) {
   if (!row) return null;
   return {
-    id: row.id,
-    user_id: row.user_id,
-    batch_id: row.batch_id,
+    id: Number(row.id),
+    user_id: Number(row.user_id),
+    batch_id: row.batch_id !== null && row.batch_id !== undefined ? Number(row.batch_id) : null,
     title: row.title,
     title_hi: row.title_hi,
     message: row.message,
@@ -154,61 +439,86 @@ function mapNotification(row) {
   };
 }
 
-function runInTransaction(conn, fn) {
-  conn.exec('BEGIN');
-  try {
-    const result = fn();
-    conn.exec('COMMIT');
-    return result;
-  } catch (err) {
-    conn.exec('ROLLBACK');
-    throw err;
-  }
+function mapLoginHistory(row) {
+  if (!row) return null;
+  return {
+    id: Number(row.id),
+    user_id: row.user_id !== null && row.user_id !== undefined ? Number(row.user_id) : null,
+    auth_method: row.auth_method,
+    identifier_masked: row.identifier_masked,
+    role: row.role || null,
+    status: row.status,
+    failure_reason: row.failure_reason || null,
+    ip_address: row.ip_address || null,
+    created_at: row.created_at
+  };
 }
 
-function createSchema(conn) {
-  conn.exec(`
+function buildSchemaSql(engine) {
+  const idCol =
+    engine === 'postgresql'
+      ? 'INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY'
+      : 'INTEGER PRIMARY KEY AUTOINCREMENT';
+  const floatCol = engine === 'postgresql' ? 'DOUBLE PRECISION' : 'REAL';
+
+  return `
     CREATE TABLE IF NOT EXISTS users (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id ${idCol},
       name TEXT NOT NULL,
       phone TEXT UNIQUE,
-      email TEXT UNIQUE COLLATE NOCASE,
+      email TEXT UNIQUE,
       password_hash TEXT,
       role TEXT NOT NULL CHECK (role IN ('farmer', 'fpo_admin', 'buyer', 'admin')),
+      auth_provider TEXT NOT NULL DEFAULT 'password',
       fpo_id TEXT NOT NULL DEFAULT 'FPO-KOLAR-01',
       locality TEXT NOT NULL DEFAULT 'Kolar, Karnataka',
       language_preference TEXT NOT NULL DEFAULT 'en',
       is_approved INTEGER NOT NULL DEFAULT 1,
       failed_attempts INTEGER NOT NULL DEFAULT 0,
       locked_until TEXT,
+      last_login_at TEXT,
+      last_login_ip TEXT,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS login_history (
+      id ${idCol},
+      user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      auth_method TEXT NOT NULL,
+      identifier_masked TEXT NOT NULL,
+      role TEXT,
+      status TEXT NOT NULL CHECK (status IN ('success', 'failed')),
+      failure_reason TEXT,
+      ip_address TEXT,
+      user_agent TEXT,
       created_at TEXT NOT NULL
     );
 
     CREATE TABLE IF NOT EXISTS crop_constants (
       crop TEXT PRIMARY KEY,
       name_hi TEXT NOT NULL,
-      base_shelf_life_hours REAL NOT NULL,
-      base_fresh_price_per_kg REAL NOT NULL,
-      processing_rate_per_kg REAL NOT NULL,
-      processing_cost_per_kg REAL NOT NULL,
-      cold_storage_rate_per_day_kg REAL NOT NULL,
-      transport_base_per_kg_km REAL NOT NULL DEFAULT 0.035,
-      q10_factor REAL NOT NULL,
-      optimal_temp_c REAL NOT NULL DEFAULT 12.0
+      base_shelf_life_hours ${floatCol} NOT NULL,
+      base_fresh_price_per_kg ${floatCol} NOT NULL,
+      processing_rate_per_kg ${floatCol} NOT NULL,
+      processing_cost_per_kg ${floatCol} NOT NULL,
+      cold_storage_rate_per_day_kg ${floatCol} NOT NULL,
+      transport_base_per_kg_km ${floatCol} NOT NULL DEFAULT 0.035,
+      q10_factor ${floatCol} NOT NULL,
+      optimal_temp_c ${floatCol} NOT NULL DEFAULT 12.0
     );
 
     CREATE TABLE IF NOT EXISTS market_prices (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id ${idCol},
       crop TEXT NOT NULL,
       mandi TEXT NOT NULL,
       state TEXT NOT NULL,
-      distance_km REAL NOT NULL,
-      modal_price_per_kg REAL NOT NULL,
-      min_price_per_kg REAL NOT NULL,
-      max_price_per_kg REAL NOT NULL,
+      distance_km ${floatCol} NOT NULL,
+      modal_price_per_kg ${floatCol} NOT NULL,
+      min_price_per_kg ${floatCol} NOT NULL,
+      max_price_per_kg ${floatCol} NOT NULL,
       trend TEXT NOT NULL,
-      price_change_pct REAL NOT NULL,
-      arrivals_tonnes REAL NOT NULL,
+      price_change_pct ${floatCol} NOT NULL,
+      arrivals_tonnes ${floatCol} NOT NULL,
       demand_index TEXT NOT NULL,
       is_manual_override INTEGER NOT NULL DEFAULT 0,
       source_type TEXT NOT NULL DEFAULT 'demo_seed',
@@ -217,17 +527,17 @@ function createSchema(conn) {
     );
 
     CREATE TABLE IF NOT EXISTS clusters (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id ${idCol},
       cluster_code TEXT NOT NULL UNIQUE,
       crop TEXT NOT NULL,
       locality TEXT NOT NULL,
       destination_mandi TEXT NOT NULL,
-      total_quantity_kg REAL NOT NULL,
-      individual_transport_cost_per_kg REAL NOT NULL,
-      pooled_transport_cost_per_kg REAL NOT NULL,
-      cost_savings_pct REAL NOT NULL,
+      total_quantity_kg ${floatCol} NOT NULL,
+      individual_transport_cost_per_kg ${floatCol} NOT NULL,
+      pooled_transport_cost_per_kg ${floatCol} NOT NULL,
+      cost_savings_pct ${floatCol} NOT NULL,
       vehicle_type TEXT NOT NULL,
-      capacity_utilization_pct REAL NOT NULL,
+      capacity_utilization_pct ${floatCol} NOT NULL,
       status TEXT NOT NULL DEFAULT 'candidate',
       confirmed_by_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
       dispatch_date TEXT,
@@ -235,21 +545,21 @@ function createSchema(conn) {
     );
 
     CREATE TABLE IF NOT EXISTS batches (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id ${idCol},
       batch_code TEXT NOT NULL UNIQUE,
       farmer_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       crop TEXT NOT NULL,
       variety TEXT NOT NULL,
-      quantity_kg REAL NOT NULL,
+      quantity_kg ${floatCol} NOT NULL,
       harvest_time TEXT NOT NULL,
       location TEXT NOT NULL,
       locality TEXT NOT NULL,
-      ambient_temp_c REAL NOT NULL,
+      ambient_temp_c ${floatCol} NOT NULL,
       storage_type TEXT NOT NULL,
-      initial_quality REAL NOT NULL,
-      current_quality REAL NOT NULL,
-      shelf_life_hrs REAL NOT NULL,
-      spoilage_risk REAL NOT NULL,
+      initial_quality ${floatCol} NOT NULL,
+      current_quality ${floatCol} NOT NULL,
+      shelf_life_hrs ${floatCol} NOT NULL,
+      spoilage_risk ${floatCol} NOT NULL,
       photo_url TEXT,
       status TEXT NOT NULL DEFAULT 'active',
       cluster_id INTEGER REFERENCES clusters(id) ON DELETE SET NULL,
@@ -258,35 +568,35 @@ function createSchema(conn) {
     );
 
     CREATE TABLE IF NOT EXISTS recommendations (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id ${idCol},
       batch_id INTEGER NOT NULL REFERENCES batches(id) ON DELETE CASCADE,
       recommended_action TEXT NOT NULL,
-      net_value_sell REAL NOT NULL,
-      net_value_store REAL NOT NULL,
-      net_value_process REAL NOT NULL,
-      net_value_redirect REAL NOT NULL,
-      best_expected_value REAL NOT NULL,
+      net_value_sell ${floatCol} NOT NULL,
+      net_value_store ${floatCol} NOT NULL,
+      net_value_process ${floatCol} NOT NULL,
+      net_value_redirect ${floatCol} NOT NULL,
+      best_expected_value ${floatCol} NOT NULL,
       formula_breakdown_json TEXT NOT NULL,
       explanation_en TEXT NOT NULL,
       explanation_hi TEXT NOT NULL,
-      confidence_score REAL NOT NULL,
+      confidence_score ${floatCol} NOT NULL,
       generated_at TEXT NOT NULL
     );
 
     CREATE TABLE IF NOT EXISTS outcomes (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id ${idCol},
       batch_id INTEGER NOT NULL REFERENCES batches(id) ON DELETE CASCADE,
       actual_action TEXT NOT NULL,
       predicted_action TEXT NOT NULL,
-      actual_value_realised REAL NOT NULL,
-      predicted_value REAL NOT NULL,
-      error_pct REAL NOT NULL,
+      actual_value_realised ${floatCol} NOT NULL,
+      predicted_value ${floatCol} NOT NULL,
+      error_pct ${floatCol} NOT NULL,
       feedback_notes TEXT,
       recorded_at TEXT NOT NULL
     );
 
     CREATE TABLE IF NOT EXISTS notifications (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id ${idCol},
       user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       batch_id INTEGER REFERENCES batches(id) ON DELETE SET NULL,
       title TEXT NOT NULL,
@@ -303,13 +613,13 @@ function createSchema(conn) {
     CREATE TABLE IF NOT EXISTS otp_records (
       phone TEXT PRIMARY KEY,
       otp_hash TEXT NOT NULL,
-      created_at REAL NOT NULL,
+      created_at ${floatCol} NOT NULL,
       attempts INTEGER NOT NULL DEFAULT 0,
       used INTEGER NOT NULL DEFAULT 0
     );
 
     CREATE TABLE IF NOT EXISTS escalations (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id ${idCol},
       ticket_id TEXT NOT NULL UNIQUE,
       user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       batch_id INTEGER REFERENCES batches(id) ON DELETE SET NULL,
@@ -318,8 +628,19 @@ function createSchema(conn) {
       created_at TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS assist_logs (
+      id ${idCol},
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      batch_id INTEGER REFERENCES batches(id) ON DELETE SET NULL,
+      language TEXT NOT NULL DEFAULT 'en',
+      query_text TEXT NOT NULL,
+      answer_text TEXT NOT NULL,
+      escalated INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS error_logs (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id ${idCol},
       timestamp TEXT NOT NULL,
       source TEXT NOT NULL DEFAULT 'backend',
       severity TEXT NOT NULL DEFAULT 'error',
@@ -335,7 +656,7 @@ function createSchema(conn) {
     );
 
     CREATE TABLE IF NOT EXISTS diagnostic_runs (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id ${idCol},
       run_id TEXT NOT NULL UNIQUE,
       triggered_by_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
       scope TEXT NOT NULL,
@@ -344,27 +665,55 @@ function createSchema(conn) {
       passed_checks INTEGER NOT NULL,
       warning_checks INTEGER NOT NULL,
       failed_checks INTEGER NOT NULL,
-      duration_ms REAL NOT NULL,
+      duration_ms ${floatCol} NOT NULL,
       results_json TEXT NOT NULL,
       created_at TEXT NOT NULL
     );
 
-    CREATE INDEX IF NOT EXISTS idx_batches_farmer ON batches(farmer_id);
-    CREATE INDEX IF NOT EXISTS idx_batches_status ON batches(status);
-    CREATE INDEX IF NOT EXISTS idx_recommendations_batch ON recommendations(batch_id);
-    CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications(user_id);
-    CREATE INDEX IF NOT EXISTS idx_error_logs_resolved ON error_logs(resolved, timestamp DESC);
-  `);
+    CREATE INDEX IF NOT EXISTS idx_users_email_lower ON users (LOWER(email));
+    CREATE INDEX IF NOT EXISTS idx_login_history_created ON login_history (created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_login_history_user ON login_history (user_id);
+    CREATE INDEX IF NOT EXISTS idx_batches_farmer ON batches (farmer_id);
+    CREATE INDEX IF NOT EXISTS idx_batches_status ON batches (status);
+    CREATE INDEX IF NOT EXISTS idx_recommendations_batch ON recommendations (batch_id);
+    CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications (user_id);
+    CREATE INDEX IF NOT EXISTS idx_assist_logs_user ON assist_logs (user_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_error_logs_resolved ON error_logs (resolved, timestamp DESC);
+  `;
 }
 
-function seedInitialData(conn) {
-  const countRow = conn.prepare('SELECT COUNT(*) AS cnt FROM users').get();
-  if (countRow && countRow.cnt > 0) {
-    // Sync optional bootstrap admin password if configured via env
+async function applySchemaMigrations() {
+  if (activeEngine === 'postgresql') {
+    await pgPool.query(buildSchemaSql('postgresql'));
+    await pgPool.query(`
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS auth_provider TEXT NOT NULL DEFAULT 'password';
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS last_login_at TEXT;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS last_login_ip TEXT;
+    `);
+    return;
+  }
+
+  sqliteDb.exec(buildSchemaSql('sqlite'));
+  const cols = sqliteDb.prepare('PRAGMA table_info(users)').all().map((c) => c.name);
+  if (!cols.includes('auth_provider')) {
+    sqliteDb.exec("ALTER TABLE users ADD COLUMN auth_provider TEXT NOT NULL DEFAULT 'password';");
+  }
+  if (!cols.includes('last_login_at')) {
+    sqliteDb.exec('ALTER TABLE users ADD COLUMN last_login_at TEXT;');
+  }
+  if (!cols.includes('last_login_ip')) {
+    sqliteDb.exec('ALTER TABLE users ADD COLUMN last_login_ip TEXT;');
+  }
+}
+
+async function seedInitialData() {
+  const countRow = await queryOne('SELECT COUNT(*) AS cnt FROM users');
+  if (countRow && Number(countRow.cnt) > 0) {
     if (ADMIN_BOOTSTRAP_PASSWORD && ADMIN_BOOTSTRAP_PASSWORD.length >= 8) {
-      conn
-        .prepare('UPDATE users SET password_hash = ? WHERE role = ?')
-        .run(hashPasswordRaw(ADMIN_BOOTSTRAP_PASSWORD), 'admin');
+      await execute('UPDATE users SET password_hash = ? WHERE role = ?', [
+        hashPasswordRaw(ADMIN_BOOTSTRAP_PASSWORD),
+        'admin'
+      ]);
     }
     return;
   }
@@ -372,27 +721,29 @@ function seedInitialData(conn) {
   const now = new Date();
   const nowIso = now.toISOString();
 
-  runInTransaction(conn, () => {
-    const insertCrop = conn.prepare(`
-      INSERT OR IGNORE INTO crop_constants (
-        crop, name_hi, base_shelf_life_hours, base_fresh_price_per_kg,
-        processing_rate_per_kg, processing_cost_per_kg, cold_storage_rate_per_day_kg,
-        transport_base_per_kg_km, q10_factor, optimal_temp_c
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-
+  await withTransaction(async (tx) => {
     for (const [cropName, data] of Object.entries(DEFAULT_CROP_PROFILES)) {
-      insertCrop.run(
-        cropName,
-        data.name_hi || cropName,
-        data.base_shelf_life_hours,
-        data.base_fresh_price_per_kg,
-        data.processing_rate_per_kg,
-        data.processing_cost_per_kg,
-        data.cold_storage_rate_per_day_kg,
-        data.transport_base_per_kg_km ?? 0.035,
-        data.q10_factor,
-        data.optimal_temp_c ?? 12.0
+      await tx.execute(
+        `
+        INSERT INTO crop_constants (
+          crop, name_hi, base_shelf_life_hours, base_fresh_price_per_kg,
+          processing_rate_per_kg, processing_cost_per_kg, cold_storage_rate_per_day_kg,
+          transport_base_per_kg_km, q10_factor, optimal_temp_c
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT (crop) DO NOTHING
+      `,
+        [
+          cropName,
+          data.name_hi || cropName,
+          data.base_shelf_life_hours,
+          data.base_fresh_price_per_kg,
+          data.processing_rate_per_kg,
+          data.processing_cost_per_kg,
+          data.cold_storage_rate_per_day_kg,
+          data.transport_base_per_kg_km ?? 0.035,
+          data.q10_factor,
+          data.optimal_temp_c ?? 12.0
+        ]
       );
     }
 
@@ -408,6 +759,7 @@ function seedInitialData(conn) {
         email: 'ramesh.farmer@agrinexus.org',
         password_hash: null,
         role: 'farmer',
+        auth_provider: 'otp',
         fpo_id: 'FPO-KOLAR-01',
         locality: 'Kolar, Karnataka',
         language_preference: 'hi'
@@ -418,6 +770,7 @@ function seedInitialData(conn) {
         email: 'suresh.farmer@agrinexus.org',
         password_hash: null,
         role: 'farmer',
+        auth_provider: 'otp',
         fpo_id: 'FPO-KOLAR-01',
         locality: 'Malur, Kolar',
         language_preference: 'en'
@@ -428,6 +781,7 @@ function seedInitialData(conn) {
         email: 'anita.farmer@agrinexus.org',
         password_hash: null,
         role: 'farmer',
+        auth_provider: 'otp',
         fpo_id: 'FPO-KOLAR-01',
         locality: 'Bangarapet, Kolar',
         language_preference: 'hi'
@@ -438,6 +792,7 @@ function seedInitialData(conn) {
         email: 'admin@kisankalyan.org',
         password_hash: null,
         role: 'fpo_admin',
+        auth_provider: 'otp',
         fpo_id: 'FPO-KOLAR-01',
         locality: 'Kolar Regional Office',
         language_preference: 'en'
@@ -448,6 +803,7 @@ function seedInitialData(conn) {
         email: 'procurement@agrofresh.in',
         password_hash: null,
         role: 'buyer',
+        auth_provider: 'otp',
         fpo_id: 'BUYER-CORP-99',
         locality: 'Bengaluru Terminal Hub',
         language_preference: 'en'
@@ -458,60 +814,65 @@ function seedInitialData(conn) {
         email: 'superadmin@agrinexus.gov.in',
         password_hash: adminPasswordHash,
         role: 'admin',
+        auth_provider: 'admin_bootstrap',
         fpo_id: 'HQ-01',
         locality: 'National Operations',
         language_preference: 'en'
       }
     ];
 
-    const insertUser = conn.prepare(`
-      INSERT INTO users (
-        name, phone, email, password_hash, role, fpo_id, locality,
-        language_preference, is_approved, failed_attempts, locked_until, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 0, NULL, ?)
-    `);
-
     const insertedUsers = [];
     for (const u of seedUsers) {
-      const info = insertUser.run(
-        u.name,
-        u.phone,
-        u.email,
-        u.password_hash,
-        u.role,
-        u.fpo_id,
-        u.locality,
-        u.language_preference,
-        nowIso
+      const uid = await tx.insertAndGetId(
+        `
+        INSERT INTO users (
+          name, phone, email, password_hash, role, auth_provider, fpo_id, locality,
+          language_preference, is_approved, failed_attempts, locked_until, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, NULL, ?)
+      `,
+        [
+          u.name,
+          u.phone,
+          u.email,
+          u.password_hash,
+          u.role,
+          u.auth_provider,
+          u.fpo_id,
+          u.locality,
+          u.language_preference,
+          nowIso
+        ]
       );
-      insertedUsers.push({ id: Number(info.lastInsertRowid), ...u });
+      insertedUsers.push({ id: uid, ...u });
     }
 
     const [farmer1, farmer2, farmer3] = insertedUsers;
 
-    const insertMarket = conn.prepare(`
-      INSERT OR IGNORE INTO market_prices (
-        crop, mandi, state, distance_km, modal_price_per_kg, min_price_per_kg,
-        max_price_per_kg, trend, price_change_pct, arrivals_tonnes, demand_index,
-        is_manual_override, source_type, fetched_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
-    `);
-
     for (const mp of INITIAL_MANDI_FEED) {
-      insertMarket.run(
-        mp.crop,
-        mp.mandi,
-        mp.state,
-        mp.distance_km,
-        mp.modal_price_per_kg,
-        mp.min_price_per_kg,
-        mp.max_price_per_kg,
-        mp.trend,
-        mp.price_change_pct,
-        mp.arrivals_tonnes,
-        mp.demand_index,
-        mp.source_type || 'demo_seed',
-        nowIso
+      await tx.execute(
+        `
+        INSERT INTO market_prices (
+          crop, mandi, state, distance_km, modal_price_per_kg, min_price_per_kg,
+          max_price_per_kg, trend, price_change_pct, arrivals_tonnes, demand_index,
+          is_manual_override, source_type, fetched_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+        ON CONFLICT (crop, mandi) DO NOTHING
+      `,
+        [
+          mp.crop,
+          mp.mandi,
+          mp.state,
+          mp.distance_km,
+          mp.modal_price_per_kg,
+          mp.min_price_per_kg,
+          mp.max_price_per_kg,
+          mp.trend,
+          mp.price_change_pct,
+          mp.arrivals_tonnes,
+          mp.demand_index,
+          mp.source_type || 'demo_seed',
+          nowIso
+        ]
       );
     }
 
@@ -573,31 +934,6 @@ function seedInitialData(conn) {
       }
     ];
 
-    const insertBatch = conn.prepare(`
-      INSERT INTO batches (
-        batch_code, farmer_id, crop, variety, quantity_kg, harvest_time,
-        location, locality, ambient_temp_c, storage_type, initial_quality,
-        current_quality, shelf_life_hrs, spoilage_risk, photo_url, status,
-        cluster_id, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
-    `);
-
-    const insertRec = conn.prepare(`
-      INSERT INTO recommendations (
-        batch_id, recommended_action, net_value_sell, net_value_store,
-        net_value_process, net_value_redirect, best_expected_value,
-        formula_breakdown_json, explanation_en, explanation_hi, confidence_score,
-        generated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-
-    const insertNotif = conn.prepare(`
-      INSERT INTO notifications (
-        user_id, batch_id, title, title_hi, message, message_hi, type,
-        severity, is_read, sent_sms, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
-    `);
-
     const createdBatches = [];
     for (const spec of batchSeeds) {
       const harvestDt = new Date(now.getTime() - spec.harvest_offset_hrs * 3600000);
@@ -609,27 +945,36 @@ function seedInitialData(conn) {
         currentTime: now
       });
 
-      const batchInfo = insertBatch.run(
-        spec.code,
-        spec.farmer.id,
-        spec.crop,
-        spec.variety,
-        spec.quantity,
-        harvestDt.toISOString(),
-        `${spec.locality} Farm Cluster`,
-        spec.locality,
-        spec.temp,
-        'Ambient Farm Shed',
-        98.0,
-        dtCalc.current_quality,
-        dtCalc.remaining_shelf_life_hrs,
-        dtCalc.spoilage_risk,
-        null,
-        spec.status,
-        nowIso,
-        nowIso
+      const batchId = await tx.insertAndGetId(
+        `
+        INSERT INTO batches (
+          batch_code, farmer_id, crop, variety, quantity_kg, harvest_time,
+          location, locality, ambient_temp_c, storage_type, initial_quality,
+          current_quality, shelf_life_hrs, spoilage_risk, photo_url, status,
+          cluster_id, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+      `,
+        [
+          spec.code,
+          spec.farmer.id,
+          spec.crop,
+          spec.variety,
+          spec.quantity,
+          harvestDt.toISOString(),
+          `${spec.locality} Farm Cluster`,
+          spec.locality,
+          spec.temp,
+          'Ambient Farm Shed',
+          98.0,
+          dtCalc.current_quality,
+          dtCalc.remaining_shelf_life_hrs,
+          dtCalc.spoilage_risk,
+          null,
+          spec.status,
+          nowIso,
+          nowIso
+        ]
       );
-      const batchId = Number(batchInfo.lastInsertRowid);
 
       const localPrice = spec.crop === 'Tomato' ? 26.5 : spec.crop === 'Onion' ? 34.0 : 22.0;
       const altPrice = spec.crop === 'Tomato' ? 42.0 : spec.crop === 'Onion' ? 38.0 : 25.0;
@@ -644,33 +989,51 @@ function seedInitialData(conn) {
         alternateMandiPricePerKg: altPrice
       });
 
-      insertRec.run(
-        batchId,
-        decCalc.recommended_action,
-        decCalc.net_values.sell_now,
-        decCalc.net_values.store,
-        decCalc.net_values.process,
-        decCalc.net_values.redirect,
-        decCalc.best_expected_value,
-        JSON.stringify(decCalc.formula_breakdown),
-        decCalc.explanation_en,
-        decCalc.explanation_hi,
-        0.96,
-        nowIso
+      await tx.execute(
+        `
+        INSERT INTO recommendations (
+          batch_id, recommended_action, net_value_sell, net_value_store,
+          net_value_process, net_value_redirect, best_expected_value,
+          formula_breakdown_json, explanation_en, explanation_hi, confidence_score,
+          generated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `,
+        [
+          batchId,
+          decCalc.recommended_action,
+          decCalc.net_values.sell_now,
+          decCalc.net_values.store,
+          decCalc.net_values.process,
+          decCalc.net_values.redirect,
+          decCalc.best_expected_value,
+          JSON.stringify(decCalc.formula_breakdown),
+          decCalc.explanation_en,
+          decCalc.explanation_hi,
+          0.96,
+          nowIso
+        ]
       );
 
       if (dtCalc.spoilage_risk >= 70.0) {
-        insertNotif.run(
-          spec.farmer.id,
-          batchId,
-          `CRITICAL SPOILAGE RISK (${Math.round(dtCalc.spoilage_risk)}%) on ${spec.code}`,
-          `अत्यधिक सड़न जोखिम चेतावनी (${Math.round(dtCalc.spoilage_risk)}%): ${spec.code}`,
-          `Produce ambient temperature (${spec.temp}°C) has accelerated decay. Divert to Processing unit immediately to save ₹${decCalc.net_values.process.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}.`,
-          `अधिक तापमान (${spec.temp}°C) के कारण फसल तेजी से खराब हो रही है। तुरंत प्रोसेसिंग में भेजकर ₹${decCalc.net_values.process.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} की आय सुरक्षित करें।`,
-          'spoilage_alert',
-          'critical',
-          1,
-          nowIso
+        await tx.execute(
+          `
+          INSERT INTO notifications (
+            user_id, batch_id, title, title_hi, message, message_hi, type,
+            severity, is_read, sent_sms, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+        `,
+          [
+            spec.farmer.id,
+            batchId,
+            `CRITICAL SPOILAGE RISK (${Math.round(dtCalc.spoilage_risk)}%) on ${spec.code}`,
+            `अत्यधिक सड़न जोखिम चेतावनी (${Math.round(dtCalc.spoilage_risk)}%): ${spec.code}`,
+            `Produce ambient temperature (${spec.temp}°C) has accelerated decay. Divert to Processing unit immediately to save ₹${decCalc.net_values.process.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}.`,
+            `अधिक तापमान (${spec.temp}°C) के कारण फसल तेजी से खराब हो रही है। तुरंत प्रोसेसिंग में भेजकर ₹${decCalc.net_values.process.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} की आय सुरक्षित करें।`,
+            'spoilage_alert',
+            'critical',
+            1,
+            nowIso
+          ]
         );
       }
 
@@ -697,18 +1060,16 @@ function seedInitialData(conn) {
       }));
       const evalRes = ClusterOptimizer.evaluateClusterFreightSavings(batchDicts, 140.0);
 
-      const clusterInfo = conn
-        .prepare(
-          `
+      const clusterId = await tx.insertAndGetId(
+        `
         INSERT INTO clusters (
           cluster_code, crop, locality, destination_mandi, total_quantity_kg,
           individual_transport_cost_per_kg, pooled_transport_cost_per_kg,
           cost_savings_pct, vehicle_type, capacity_utilization_pct, status,
           confirmed_by_id, dispatch_date, created_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'candidate', NULL, NULL, ?)
-      `
-        )
-        .run(
+      `,
+        [
           'CLUS-KOLAR-TOM-01',
           'Tomato',
           'Kolar District Hub',
@@ -720,22 +1081,39 @@ function seedInitialData(conn) {
           evalRes.vehicle_type,
           evalRes.capacity_utilization_pct,
           nowIso
-        );
-      const clusterId = Number(clusterInfo.lastInsertRowid);
-      const updateClusterStmt = conn.prepare('UPDATE batches SET cluster_id = ? WHERE id = ?');
+        ]
+      );
       for (const b of tomatoBatches) {
-        updateClusterStmt.run(clusterId, b.id);
+        await tx.execute('UPDATE batches SET cluster_id = ? WHERE id = ?', [clusterId, b.id]);
       }
     }
   });
 }
 
-export function initStore(customPath = null) {
-  if (sqliteDb && !customPath) return sqliteDb;
-  if (sqliteDb && customPath) {
-    closeStore();
+export async function initStore(customPath = null) {
+  if (!customPath && (sqliteDb || pgPool)) {
+    return { engine: activeEngine };
+  }
+  if (customPath && (sqliteDb || pgPool)) {
+    await closeStore();
   }
 
+  // Use PostgreSQL whenever DATABASE_URL is configured and tests did not pass an explicit SQLite path
+  if (!customPath && DATABASE_URL) {
+    activeEngine = 'postgresql';
+    activeDbPath = 'postgresql://cloud-managed';
+    pgPool = new Pool({
+      connectionString: DATABASE_URL,
+      ssl: shouldUsePgSsl(DATABASE_URL) ? { rejectUnauthorized: false } : false,
+      max: 10,
+      idleTimeoutMillis: 30000
+    });
+    await applySchemaMigrations();
+    await seedInitialData();
+    return { engine: 'postgresql' };
+  }
+
+  activeEngine = 'sqlite';
   activeDbPath = customPath || DATABASE_PATH;
   if (activeDbPath !== ':memory:') {
     const dir = path.dirname(activeDbPath);
@@ -749,24 +1127,46 @@ export function initStore(customPath = null) {
   sqliteDb.exec('PRAGMA foreign_keys = ON;');
   sqliteDb.exec('PRAGMA busy_timeout = 5000;');
 
-  createSchema(sqliteDb);
-  seedInitialData(sqliteDb);
-  return sqliteDb;
+  await applySchemaMigrations();
+  await seedInitialData();
+  return { engine: 'sqlite' };
 }
 
-export function closeStore() {
+export async function closeStore() {
   if (sqliteDb) {
     sqliteDb.close();
     sqliteDb = null;
   }
+  if (pgPool) {
+    await pgPool.end();
+    pgPool = null;
+  }
 }
 
-export function getDatabaseStatus() {
-  const conn = getDb();
+export async function getDatabaseStatus() {
+  await ensureInitialized();
   const t0 = performance.now();
-  const quickCheckRow = conn.prepare('PRAGMA quick_check(1)').get();
-  const journalRow = conn.prepare('PRAGMA journal_mode').get();
-  const fkRow = conn.prepare('PRAGMA foreign_keys').get();
+
+  if (activeEngine === 'postgresql') {
+    const pingRow = await queryOne('SELECT current_database() AS db_name, 1 AS ok');
+    const latencyMs = Math.round((performance.now() - t0) * 100) / 100;
+    return {
+      engine: 'PostgreSQL Cloud Persistent (Free Tier)',
+      engine_type: 'postgresql',
+      path: 'Cloud PostgreSQL (DATABASE_URL)',
+      connected: Boolean(pingRow && Number(pingRow.ok) === 1),
+      integrity: 'ok',
+      journal_mode: 'mvcc',
+      foreign_keys_enabled: true,
+      query_latency_ms: latencyMs,
+      file_size_bytes: 0,
+      database_name: pingRow?.db_name || 'agrinexus'
+    };
+  }
+
+  const quickCheckRow = sqliteDb.prepare('PRAGMA quick_check(1)').get();
+  const journalRow = sqliteDb.prepare('PRAGMA journal_mode').get();
+  const fkRow = sqliteDb.prepare('PRAGMA foreign_keys').get();
   const latencyMs = Math.round((performance.now() - t0) * 100) / 100;
 
   let fileSizeBytes = 0;
@@ -779,145 +1179,206 @@ export function getDatabaseStatus() {
   const fkVal = fkRow ? Boolean(Object.values(fkRow)[0]) : false;
 
   return {
-    engine: activeDbPath === ':memory:' ? 'SQLite (In-Memory Test)' : `SQLite Persistent (${String(journalVal).toUpperCase()})`,
+    engine:
+      activeDbPath === ':memory:'
+        ? 'SQLite (In-Memory Test)'
+        : `SQLite Persistent (${String(journalVal).toUpperCase()})`,
+    engine_type: 'sqlite',
     path: activeDbPath,
     connected: true,
     integrity: String(integrityVal),
     journal_mode: String(journalVal),
     foreign_keys_enabled: fkVal,
     query_latency_ms: latencyMs,
-    file_size_bytes: fileSizeBytes
+    file_size_bytes: fileSizeBytes,
+    database_name: activeDbPath === ':memory:' ? ':memory:' : path.basename(activeDbPath)
   };
 }
 
 // --- Users ---
-export function getUserById(userId) {
-  const row = getDb().prepare('SELECT * FROM users WHERE id = ?').get(Number(userId));
+export async function getUserById(userId) {
+  const row = await queryOne('SELECT * FROM users WHERE id = ?', [Number(userId)]);
   return mapUser(row);
 }
 
-export function getUserByPhone(phone) {
+export async function getUserByPhone(phone) {
   if (!phone) return null;
-  const row = getDb().prepare('SELECT * FROM users WHERE phone = ?').get(String(phone));
+  const row = await queryOne('SELECT * FROM users WHERE phone = ?', [String(phone)]);
   return mapUser(row);
 }
 
-export function getUserByEmail(email) {
+export async function getUserByEmail(email) {
   if (!email) return null;
-  const row = getDb().prepare('SELECT * FROM users WHERE email = ? COLLATE NOCASE').get(String(email));
+  const row = await queryOne('SELECT * FROM users WHERE LOWER(email) = LOWER(?)', [String(email).trim()]);
   return mapUser(row);
 }
 
-export function listUsers() {
-  return getDb().prepare('SELECT * FROM users ORDER BY id ASC').all().map(mapUser);
+export async function listUsers() {
+  const rows = await queryAll('SELECT * FROM users ORDER BY id ASC');
+  return rows.map(mapUser);
 }
 
-export function createUser({
+export async function createUser({
   name,
   phone = null,
   email = null,
   password_hash = null,
   role = 'farmer',
+  auth_provider = 'password',
   fpo_id = 'FPO-KOLAR-01',
   locality = 'Kolar, Karnataka',
   language_preference = 'en',
   is_approved = true
 }) {
-  const conn = getDb();
   const nowIso = new Date().toISOString();
-  const info = conn
-    .prepare(
-      `
+  const cleanEmail = email ? String(email).trim().toLowerCase() : null;
+  const newId = await insertAndGetId(
+    `
     INSERT INTO users (
-      name, phone, email, password_hash, role, fpo_id, locality,
+      name, phone, email, password_hash, role, auth_provider, fpo_id, locality,
       language_preference, is_approved, failed_attempts, locked_until, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?)
-  `
-    )
-    .run(
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?)
+  `,
+    [
       name,
       phone || null,
-      email || null,
+      cleanEmail,
       password_hash,
       role,
+      auth_provider || 'password',
       fpo_id,
       locality,
       language_preference || 'en',
       is_approved ? 1 : 0,
       nowIso
-    );
-  return getUserById(Number(info.lastInsertRowid));
+    ]
+  );
+  return getUserById(newId);
 }
 
-export function updateUserAuthState(userId, failedAttempts, lockedUntil) {
-  getDb()
-    .prepare('UPDATE users SET failed_attempts = ?, locked_until = ? WHERE id = ?')
-    .run(
-      failedAttempts || 0,
-      lockedUntil ? new Date(lockedUntil).toISOString() : null,
-      Number(userId)
-    );
+export async function updateUserAuthState(userId, failedAttempts, lockedUntil) {
+  await execute('UPDATE users SET failed_attempts = ?, locked_until = ? WHERE id = ?', [
+    failedAttempts || 0,
+    lockedUntil ? new Date(lockedUntil).toISOString() : null,
+    Number(userId)
+  ]);
 }
 
-export function updateUserPassword(userId, passwordHash) {
-  getDb()
-    .prepare(
-      'UPDATE users SET password_hash = ?, failed_attempts = 0, locked_until = NULL WHERE id = ?'
-    )
-    .run(passwordHash, Number(userId));
+export async function updateUserPassword(userId, passwordHash) {
+  await execute(
+    'UPDATE users SET password_hash = ?, failed_attempts = 0, locked_until = NULL WHERE id = ?',
+    [passwordHash, Number(userId)]
+  );
 }
 
-export function updateUserApproval(userId, isApproved) {
-  const info = getDb()
-    .prepare('UPDATE users SET is_approved = ? WHERE id = ?')
-    .run(isApproved ? 1 : 0, Number(userId));
+export async function updateUserApproval(userId, isApproved) {
+  const info = await execute('UPDATE users SET is_approved = ? WHERE id = ?', [
+    isApproved ? 1 : 0,
+    Number(userId)
+  ]);
   return info.changes > 0;
 }
 
-export function adminNeedsSetup() {
+export async function adminNeedsSetup() {
   if (ADMIN_BOOTSTRAP_PASSWORD && ADMIN_BOOTSTRAP_PASSWORD.length >= 8) {
     return false;
   }
-  const row = getDb()
-    .prepare("SELECT COUNT(*) AS cnt FROM users WHERE role = 'admin' AND password_hash IS NOT NULL")
-    .get();
-  return !row || row.cnt === 0;
+  const row = await queryOne(
+    "SELECT COUNT(*) AS cnt FROM users WHERE role = 'admin' AND password_hash IS NOT NULL"
+  );
+  return !row || Number(row.cnt) === 0;
 }
 
-export function claimInitialAdminPassword(passwordHash) {
-  const conn = getDb();
-  return runInTransaction(conn, () => {
-    const existing = conn
-      .prepare("SELECT COUNT(*) AS cnt FROM users WHERE role = 'admin' AND password_hash IS NOT NULL")
-      .get();
-    if (existing && existing.cnt > 0) {
+export async function claimInitialAdminPassword(passwordHash) {
+  return withTransaction(async (tx) => {
+    const existing = await tx.queryOne(
+      "SELECT COUNT(*) AS cnt FROM users WHERE role = 'admin' AND password_hash IS NOT NULL"
+    );
+    if (existing && Number(existing.cnt) > 0) {
       return null;
     }
-    const admin = conn.prepare("SELECT * FROM users WHERE role = 'admin' ORDER BY id ASC LIMIT 1").get();
+    const admin = await tx.queryOne("SELECT * FROM users WHERE role = 'admin' ORDER BY id ASC LIMIT 1");
     if (!admin) return null;
-    conn
-      .prepare(
-        'UPDATE users SET password_hash = ?, failed_attempts = 0, locked_until = NULL WHERE id = ?'
-      )
-      .run(passwordHash, admin.id);
-    return getUserById(admin.id);
+    await tx.execute(
+      'UPDATE users SET password_hash = ?, failed_attempts = 0, locked_until = NULL WHERE id = ?',
+      [passwordHash, Number(admin.id)]
+    );
+    const updated = await tx.queryOne('SELECT * FROM users WHERE id = ?', [Number(admin.id)]);
+    return mapUser(updated);
   });
 }
 
-// --- Crop Constants ---
-export function listCropConstants() {
-  return getDb().prepare('SELECT * FROM crop_constants ORDER BY crop ASC').all();
-}
+// --- Login Audit History ---
+export async function recordLoginEvent({
+  user_id = null,
+  auth_method = 'password',
+  identifier = '',
+  role = null,
+  status = 'success',
+  failure_reason = null,
+  ip_address = null,
+  user_agent = null
+}) {
+  const nowIso = new Date().toISOString();
+  const masked = maskAuthIdentifier(identifier);
+  const safeIp = ip_address ? String(ip_address).slice(0, 64) : null;
+  const safeUa = user_agent ? String(user_agent).slice(0, 200) : null;
 
-export function getCropConstant(crop) {
-  if (!crop) return null;
-  return getDb().prepare('SELECT * FROM crop_constants WHERE crop = ?').get(String(crop)) || null;
-}
-
-export function upsertCropConstant(data) {
-  getDb()
-    .prepare(
+  await withTransaction(async (tx) => {
+    await tx.execute(
       `
+      INSERT INTO login_history (
+        user_id, auth_method, identifier_masked, role, status,
+        failure_reason, ip_address, user_agent, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `,
+      [
+        user_id ? Number(user_id) : null,
+        String(auth_method || 'password').slice(0, 32),
+        masked,
+        role ? String(role).slice(0, 32) : null,
+        status === 'failed' ? 'failed' : 'success',
+        failure_reason ? String(failure_reason).slice(0, 240) : null,
+        safeIp,
+        safeUa,
+        nowIso
+      ]
+    );
+
+    if (status === 'success' && user_id) {
+      await tx.execute('UPDATE users SET last_login_at = ?, last_login_ip = ? WHERE id = ?', [
+        nowIso,
+        safeIp,
+        Number(user_id)
+      ]);
+    }
+
+    // Keep audit trail compact (latest 500 rows)
+    await tx.execute(
+      'DELETE FROM login_history WHERE id NOT IN (SELECT id FROM login_history ORDER BY id DESC LIMIT 500)'
+    );
+  });
+}
+
+export async function listLoginHistory(limit = 25) {
+  const safeLimit = Math.max(1, Math.min(100, Number(limit) || 25));
+  const rows = await queryAll('SELECT * FROM login_history ORDER BY id DESC LIMIT ?', [safeLimit]);
+  return rows.map(mapLoginHistory);
+}
+
+// --- Crop Constants ---
+export async function listCropConstants() {
+  return queryAll('SELECT * FROM crop_constants ORDER BY crop ASC');
+}
+
+export async function getCropConstant(crop) {
+  if (!crop) return null;
+  return queryOne('SELECT * FROM crop_constants WHERE crop = ?', [String(crop)]);
+}
+
+export async function upsertCropConstant(data) {
+  await execute(
+    `
     INSERT INTO crop_constants (
       crop, name_hi, base_shelf_life_hours, base_fresh_price_per_kg,
       processing_rate_per_kg, processing_cost_per_kg, cold_storage_rate_per_day_kg,
@@ -933,9 +1394,8 @@ export function upsertCropConstant(data) {
       transport_base_per_kg_km = excluded.transport_base_per_kg_km,
       q10_factor = excluded.q10_factor,
       optimal_temp_c = excluded.optimal_temp_c
-  `
-    )
-    .run(
+  `,
+    [
       data.crop,
       data.name_hi || data.crop,
       data.base_shelf_life_hours,
@@ -946,43 +1406,38 @@ export function upsertCropConstant(data) {
       data.transport_base_per_kg_km ?? 0.035,
       data.q10_factor,
       data.optimal_temp_c ?? 12.0
-    );
+    ]
+  );
 }
 
 // --- Market Prices ---
-export function listMarketPrices(cropFilter = null) {
-  const conn = getDb();
+export async function listMarketPrices(cropFilter = null) {
   if (cropFilter) {
     const q = `%${String(cropFilter).toLowerCase()}%`;
-    return conn
-      .prepare(
-        'SELECT * FROM market_prices WHERE LOWER(crop) LIKE ? ORDER BY modal_price_per_kg DESC'
-      )
-      .all(q)
-      .map(mapMarketPrice);
+    const rows = await queryAll(
+      'SELECT * FROM market_prices WHERE LOWER(crop) LIKE ? ORDER BY modal_price_per_kg DESC',
+      [q]
+    );
+    return rows.map(mapMarketPrice);
   }
-  return conn
-    .prepare('SELECT * FROM market_prices ORDER BY modal_price_per_kg DESC')
-    .all()
-    .map(mapMarketPrice);
+  const rows = await queryAll('SELECT * FROM market_prices ORDER BY modal_price_per_kg DESC');
+  return rows.map(mapMarketPrice);
 }
 
-export function getMarketPriceById(id) {
-  const row = getDb().prepare('SELECT * FROM market_prices WHERE id = ?').get(Number(id));
+export async function getMarketPriceById(id) {
+  const row = await queryOne('SELECT * FROM market_prices WHERE id = ?', [Number(id)]);
   return mapMarketPrice(row);
 }
 
-export function updateMarketPriceAndNotifyFarmers(
+export async function updateMarketPriceAndNotifyFarmers(
   marketPriceId,
   { modal_price_per_kg, min_price_per_kg, max_price_per_kg, trend, price_change_pct },
   notifications
 ) {
-  const conn = getDb();
   const nowIso = new Date().toISOString();
-  return runInTransaction(conn, () => {
-    conn
-      .prepare(
-        `
+  return withTransaction(async (tx) => {
+    await tx.execute(
+      `
       UPDATE market_prices
       SET modal_price_per_kg = ?,
           min_price_per_kg = COALESCE(?, min_price_per_kg),
@@ -990,9 +1445,8 @@ export function updateMarketPriceAndNotifyFarmers(
           trend = ?, price_change_pct = ?,
           is_manual_override = 1, source_type = 'admin_override', fetched_at = ?
       WHERE id = ?
-    `
-      )
-      .run(
+    `,
+      [
         modal_price_per_kg,
         min_price_per_kg ?? null,
         max_price_per_kg ?? null,
@@ -1000,66 +1454,47 @@ export function updateMarketPriceAndNotifyFarmers(
         price_change_pct,
         nowIso,
         Number(marketPriceId)
-      );
-
-    const insertNotif = conn.prepare(`
-      INSERT INTO notifications (
-        user_id, batch_id, title, title_hi, message, message_hi, type,
-        severity, is_read, sent_sms, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
-    `);
+      ]
+    );
 
     for (const n of notifications) {
-      insertNotif.run(
-        n.user_id,
-        n.batch_id ?? null,
-        n.title,
-        n.title_hi || null,
-        n.message,
-        n.message_hi || null,
-        n.type,
-        n.severity,
-        n.sent_sms ? 1 : 0,
-        nowIso
+      await tx.execute(
+        `
+        INSERT INTO notifications (
+          user_id, batch_id, title, title_hi, message, message_hi, type,
+          severity, is_read, sent_sms, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+      `,
+        [
+          n.user_id,
+          n.batch_id ?? null,
+          n.title,
+          n.title_hi || null,
+          n.message,
+          n.message_hi || null,
+          n.type,
+          n.severity,
+          n.sent_sms ? 1 : 0,
+          nowIso
+        ]
       );
     }
-    return getMarketPriceById(marketPriceId);
+    const row = await tx.queryOne('SELECT * FROM market_prices WHERE id = ?', [Number(marketPriceId)]);
+    return mapMarketPrice(row);
   });
 }
 
-export function upsertLiveMarketPrices(entries = []) {
-  const conn = getDb();
+export async function upsertLiveMarketPrices(entries = []) {
   const nowIso = new Date().toISOString();
   let syncedCount = 0;
   let skippedOverrides = 0;
 
-  return runInTransaction(conn, () => {
-    const selectStmt = conn.prepare(
-      'SELECT * FROM market_prices WHERE LOWER(crop) = LOWER(?) AND LOWER(mandi) = LOWER(?)'
-    );
-    const insertStmt = conn.prepare(`
-      INSERT INTO market_prices (
-        crop, mandi, state, distance_km, modal_price_per_kg, min_price_per_kg,
-        max_price_per_kg, trend, price_change_pct, arrivals_tonnes, demand_index,
-        is_manual_override, source_type, fetched_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'agmarknet_live', ?)
-    `);
-    const updateStmt = conn.prepare(`
-      UPDATE market_prices
-      SET state = ?,
-          modal_price_per_kg = ?,
-          min_price_per_kg = ?,
-          max_price_per_kg = ?,
-          trend = ?,
-          price_change_pct = ?,
-          is_manual_override = 0,
-          source_type = 'agmarknet_live',
-          fetched_at = ?
-      WHERE id = ?
-    `);
-
+  return withTransaction(async (tx) => {
     for (const entry of entries) {
-      const existing = selectStmt.get(entry.crop, entry.mandi);
+      const existing = await tx.queryOne(
+        'SELECT * FROM market_prices WHERE LOWER(crop) = LOWER(?) AND LOWER(mandi) = LOWER(?)',
+        [entry.crop, entry.mandi]
+      );
       if (existing && (existing.is_manual_override === 1 || existing.source_type === 'admin_override')) {
         skippedOverrides += 1;
         continue;
@@ -1073,30 +1508,54 @@ export function upsertLiveMarketPrices(entries = []) {
       const fetchedAt = entry.fetched_at || nowIso;
 
       if (existing) {
-        updateStmt.run(
-          entry.state,
-          entry.modal_price_per_kg,
-          entry.min_price_per_kg,
-          entry.max_price_per_kg,
-          trend,
-          diffPct,
-          fetchedAt,
-          existing.id
+        await tx.execute(
+          `
+          UPDATE market_prices
+          SET state = ?,
+              modal_price_per_kg = ?,
+              min_price_per_kg = ?,
+              max_price_per_kg = ?,
+              trend = ?,
+              price_change_pct = ?,
+              is_manual_override = 0,
+              source_type = 'agmarknet_live',
+              fetched_at = ?
+          WHERE id = ?
+        `,
+          [
+            entry.state,
+            entry.modal_price_per_kg,
+            entry.min_price_per_kg,
+            entry.max_price_per_kg,
+            trend,
+            diffPct,
+            fetchedAt,
+            Number(existing.id)
+          ]
         );
       } else {
-        insertStmt.run(
-          entry.crop,
-          entry.mandi,
-          entry.state,
-          entry.distance_km ?? 0,
-          entry.modal_price_per_kg,
-          entry.min_price_per_kg,
-          entry.max_price_per_kg,
-          trend,
-          diffPct,
-          entry.arrivals_tonnes ?? 0,
-          entry.demand_index || 'Moderate',
-          fetchedAt
+        await tx.execute(
+          `
+          INSERT INTO market_prices (
+            crop, mandi, state, distance_km, modal_price_per_kg, min_price_per_kg,
+            max_price_per_kg, trend, price_change_pct, arrivals_tonnes, demand_index,
+            is_manual_override, source_type, fetched_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'agmarknet_live', ?)
+        `,
+          [
+            entry.crop,
+            entry.mandi,
+            entry.state,
+            entry.distance_km ?? 0,
+            entry.modal_price_per_kg,
+            entry.min_price_per_kg,
+            entry.max_price_per_kg,
+            trend,
+            diffPct,
+            entry.arrivals_tonnes ?? 0,
+            entry.demand_index || 'Moderate',
+            fetchedAt
+          ]
         );
       }
       syncedCount += 1;
@@ -1106,20 +1565,18 @@ export function upsertLiveMarketPrices(entries = []) {
   });
 }
 
-export function insertRecommendationForBatch(batchId, recData) {
+export async function insertRecommendationForBatch(batchId, recData) {
   const nowIso = new Date().toISOString();
-  getDb()
-    .prepare(
-      `
+  await execute(
+    `
       INSERT INTO recommendations (
         batch_id, recommended_action, net_value_sell, net_value_store,
         net_value_process, net_value_redirect, best_expected_value,
         formula_breakdown_json, explanation_en, explanation_hi,
         confidence_score, generated_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `
-    )
-    .run(
+    `,
+    [
       Number(batchId),
       recData.recommended_action,
       recData.net_value_sell,
@@ -1132,12 +1589,12 @@ export function insertRecommendationForBatch(batchId, recData) {
       recData.explanation_hi,
       recData.confidence_score ?? 0.96,
       nowIso
-    );
+    ]
+  );
 }
 
 // --- Batches ---
-export function listBatches({ farmerId = null, status = 'all' } = {}) {
-  const conn = getDb();
+export async function listBatches({ farmerId = null, status = 'all' } = {}) {
   const clauses = [];
   const params = [];
 
@@ -1151,38 +1608,33 @@ export function listBatches({ farmerId = null, status = 'all' } = {}) {
   }
 
   const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
-  return conn
-    .prepare(`SELECT * FROM batches ${where} ORDER BY created_at DESC, id DESC`)
-    .all(...params)
-    .map(mapBatch);
+  const rows = await queryAll(`SELECT * FROM batches ${where} ORDER BY created_at DESC, id DESC`, params);
+  return rows.map(mapBatch);
 }
 
-export function getBatchById(batchId) {
-  const row = getDb().prepare('SELECT * FROM batches WHERE id = ?').get(Number(batchId));
+export async function getBatchById(batchId) {
+  const row = await queryOne('SELECT * FROM batches WHERE id = ?', [Number(batchId)]);
   return mapBatch(row);
 }
 
-export function batchCodeExists(code) {
-  const row = getDb().prepare('SELECT 1 FROM batches WHERE batch_code = ?').get(String(code));
+export async function batchCodeExists(code) {
+  const row = await queryOne('SELECT 1 AS found FROM batches WHERE batch_code = ?', [String(code)]);
   return Boolean(row);
 }
 
-export function createBatchWithTwinAndRec(batchData, recData, notificationData = null) {
-  const conn = getDb();
+export async function createBatchWithTwinAndRec(batchData, recData, notificationData = null) {
   const nowIso = new Date().toISOString();
-  return runInTransaction(conn, () => {
-    const batchInfo = conn
-      .prepare(
-        `
+  return withTransaction(async (tx) => {
+    const batchId = await tx.insertAndGetId(
+      `
       INSERT INTO batches (
         batch_code, farmer_id, crop, variety, quantity_kg, harvest_time,
         location, locality, ambient_temp_c, storage_type, initial_quality,
         current_quality, shelf_life_hrs, spoilage_risk, photo_url, status,
         cluster_id, created_at, updated_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', NULL, ?, ?)
-    `
-      )
-      .run(
+    `,
+      [
         batchData.batch_code,
         batchData.farmer_id,
         batchData.crop,
@@ -1200,21 +1652,19 @@ export function createBatchWithTwinAndRec(batchData, recData, notificationData =
         batchData.photo_url || null,
         nowIso,
         nowIso
-      );
-    const batchId = Number(batchInfo.lastInsertRowid);
+      ]
+    );
 
-    conn
-      .prepare(
-        `
+    await tx.execute(
+      `
       INSERT INTO recommendations (
         batch_id, recommended_action, net_value_sell, net_value_store,
         net_value_process, net_value_redirect, best_expected_value,
         formula_breakdown_json, explanation_en, explanation_hi,
         confidence_score, generated_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `
-      )
-      .run(
+    `,
+      [
         batchId,
         recData.recommended_action,
         recData.net_value_sell,
@@ -1227,19 +1677,18 @@ export function createBatchWithTwinAndRec(batchData, recData, notificationData =
         recData.explanation_hi,
         recData.confidence_score ?? 0.96,
         nowIso
-      );
+      ]
+    );
 
     if (notificationData) {
-      conn
-        .prepare(
-          `
+      await tx.execute(
+        `
         INSERT INTO notifications (
           user_id, batch_id, title, title_hi, message, message_hi, type,
           severity, is_read, sent_sms, created_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
-      `
-        )
-        .run(
+      `,
+        [
           notificationData.user_id,
           batchId,
           notificationData.title,
@@ -1250,43 +1699,45 @@ export function createBatchWithTwinAndRec(batchData, recData, notificationData =
           notificationData.severity,
           notificationData.sent_sms ? 1 : 0,
           nowIso
-        );
+        ]
+      );
     }
 
-    return getBatchById(batchId);
+    const row = await tx.queryOne('SELECT * FROM batches WHERE id = ?', [batchId]);
+    return mapBatch(row);
   });
 }
 
-export function updateBatchStatus(batchId, status) {
+export async function updateBatchStatus(batchId, status) {
   const nowIso = new Date().toISOString();
-  const info = getDb()
-    .prepare('UPDATE batches SET status = ?, updated_at = ? WHERE id = ?')
-    .run(String(status), nowIso, Number(batchId));
+  const info = await execute('UPDATE batches SET status = ?, updated_at = ? WHERE id = ?', [
+    String(status),
+    nowIso,
+    Number(batchId)
+  ]);
   return info.changes > 0;
 }
 
 // --- Recommendations & Outcomes ---
-export function getLatestRecommendation(batchId) {
-  const row = getDb()
-    .prepare('SELECT * FROM recommendations WHERE batch_id = ? ORDER BY id DESC LIMIT 1')
-    .get(Number(batchId));
+export async function getLatestRecommendation(batchId) {
+  const row = await queryOne(
+    'SELECT * FROM recommendations WHERE batch_id = ? ORDER BY id DESC LIMIT 1',
+    [Number(batchId)]
+  );
   return mapRecommendation(row);
 }
 
-export function createOutcomeAndCompleteBatch(outcomeData) {
-  const conn = getDb();
+export async function createOutcomeAndCompleteBatch(outcomeData) {
   const nowIso = new Date().toISOString();
-  return runInTransaction(conn, () => {
-    conn
-      .prepare(
-        `
+  return withTransaction(async (tx) => {
+    await tx.execute(
+      `
       INSERT INTO outcomes (
         batch_id, actual_action, predicted_action, actual_value_realised,
         predicted_value, error_pct, feedback_notes, recorded_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `
-      )
-      .run(
+    `,
+      [
         outcomeData.batch_id,
         outcomeData.actual_action,
         outcomeData.predicted_action,
@@ -1295,54 +1746,54 @@ export function createOutcomeAndCompleteBatch(outcomeData) {
         outcomeData.error_pct,
         outcomeData.feedback_notes || null,
         nowIso
-      );
+      ]
+    );
 
-    conn
-      .prepare("UPDATE batches SET status = 'completed', updated_at = ? WHERE id = ?")
-      .run(nowIso, outcomeData.batch_id);
+    await tx.execute("UPDATE batches SET status = 'completed', updated_at = ? WHERE id = ?", [
+      nowIso,
+      outcomeData.batch_id
+    ]);
   });
 }
 
 // --- Clusters ---
-export function listClusters(status = null) {
-  const conn = getDb();
+export async function listClusters(status = null) {
   if (status && status !== 'all') {
-    return conn
-      .prepare('SELECT * FROM clusters WHERE status = ? ORDER BY created_at DESC, id DESC')
-      .all(String(status))
-      .map(mapCluster);
+    const rows = await queryAll(
+      'SELECT * FROM clusters WHERE status = ? ORDER BY created_at DESC, id DESC',
+      [String(status)]
+    );
+    return rows.map(mapCluster);
   }
-  return conn.prepare('SELECT * FROM clusters ORDER BY created_at DESC, id DESC').all().map(mapCluster);
+  const rows = await queryAll('SELECT * FROM clusters ORDER BY created_at DESC, id DESC');
+  return rows.map(mapCluster);
 }
 
-export function getClusterById(clusterId) {
-  const row = getDb().prepare('SELECT * FROM clusters WHERE id = ?').get(Number(clusterId));
+export async function getClusterById(clusterId) {
+  const row = await queryOne('SELECT * FROM clusters WHERE id = ?', [Number(clusterId)]);
   return mapCluster(row);
 }
 
-export function listBatchesInCluster(clusterId) {
-  return getDb()
-    .prepare('SELECT * FROM batches WHERE cluster_id = ? ORDER BY id ASC')
-    .all(Number(clusterId))
-    .map(mapBatch);
+export async function listBatchesInCluster(clusterId) {
+  const rows = await queryAll('SELECT * FROM batches WHERE cluster_id = ? ORDER BY id ASC', [
+    Number(clusterId)
+  ]);
+  return rows.map(mapBatch);
 }
 
-export function createClusterWithBatches(clusterData, batchIds) {
-  const conn = getDb();
+export async function createClusterWithBatches(clusterData, batchIds) {
   const nowIso = new Date().toISOString();
-  return runInTransaction(conn, () => {
-    const info = conn
-      .prepare(
-        `
+  return withTransaction(async (tx) => {
+    const clusterId = await tx.insertAndGetId(
+      `
       INSERT INTO clusters (
         cluster_code, crop, locality, destination_mandi, total_quantity_kg,
         individual_transport_cost_per_kg, pooled_transport_cost_per_kg,
         cost_savings_pct, vehicle_type, capacity_utilization_pct, status,
         confirmed_by_id, dispatch_date, created_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'candidate', NULL, NULL, ?)
-    `
-      )
-      .run(
+    `,
+      [
         clusterData.cluster_code,
         clusterData.crop,
         clusterData.locality,
@@ -1354,105 +1805,109 @@ export function createClusterWithBatches(clusterData, batchIds) {
         clusterData.vehicle_type,
         clusterData.capacity_utilization_pct,
         nowIso
-      );
-    const clusterId = Number(info.lastInsertRowid);
-    const stmt = conn.prepare('UPDATE batches SET cluster_id = ?, updated_at = ? WHERE id = ?');
+      ]
+    );
     for (const bid of batchIds) {
-      stmt.run(clusterId, nowIso, Number(bid));
+      await tx.execute('UPDATE batches SET cluster_id = ?, updated_at = ? WHERE id = ?', [
+        clusterId,
+        nowIso,
+        Number(bid)
+      ]);
     }
-    return getClusterById(clusterId);
+    const row = await tx.queryOne('SELECT * FROM clusters WHERE id = ?', [clusterId]);
+    return mapCluster(row);
   });
 }
 
-export function confirmClusterAndNotify(
+export async function confirmClusterAndNotify(
   clusterId,
   confirmedById,
   dispatchDate,
   destinationMandi,
   notifications
 ) {
-  const conn = getDb();
   const nowIso = new Date().toISOString();
-  return runInTransaction(conn, () => {
-    conn
-      .prepare(
-        `
+  return withTransaction(async (tx) => {
+    await tx.execute(
+      `
       UPDATE clusters
       SET status = 'confirmed', confirmed_by_id = ?, dispatch_date = ?, destination_mandi = ?
       WHERE id = ?
-    `
-      )
-      .run(
+    `,
+      [
         Number(confirmedById),
         new Date(dispatchDate).toISOString(),
         destinationMandi,
         Number(clusterId)
-      );
-
-    const insertNotif = conn.prepare(`
-      INSERT INTO notifications (
-        user_id, batch_id, title, title_hi, message, message_hi, type,
-        severity, is_read, sent_sms, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
-    `);
+      ]
+    );
 
     for (const n of notifications) {
-      insertNotif.run(
-        n.user_id,
-        n.batch_id ?? null,
-        n.title,
-        n.title_hi || null,
-        n.message,
-        n.message_hi || null,
-        n.type,
-        n.severity,
-        n.sent_sms ? 1 : 0,
-        nowIso
+      await tx.execute(
+        `
+        INSERT INTO notifications (
+          user_id, batch_id, title, title_hi, message, message_hi, type,
+          severity, is_read, sent_sms, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+      `,
+        [
+          n.user_id,
+          n.batch_id ?? null,
+          n.title,
+          n.title_hi || null,
+          n.message,
+          n.message_hi || null,
+          n.type,
+          n.severity,
+          n.sent_sms ? 1 : 0,
+          nowIso
+        ]
       );
     }
 
-    return getClusterById(clusterId);
+    const row = await tx.queryOne('SELECT * FROM clusters WHERE id = ?', [Number(clusterId)]);
+    return mapCluster(row);
   });
 }
 
 // --- Notifications ---
-export function listNotificationsForUser(userId) {
-  return getDb()
-    .prepare('SELECT * FROM notifications WHERE user_id = ? ORDER BY created_at DESC, id DESC')
-    .all(Number(userId))
-    .map(mapNotification);
+export async function listNotificationsForUser(userId) {
+  const rows = await queryAll(
+    'SELECT * FROM notifications WHERE user_id = ? ORDER BY created_at DESC, id DESC',
+    [Number(userId)]
+  );
+  return rows.map(mapNotification);
 }
 
-export function getNotificationById(notifId) {
-  const row = getDb().prepare('SELECT * FROM notifications WHERE id = ?').get(Number(notifId));
+export async function getNotificationById(notifId) {
+  const row = await queryOne('SELECT * FROM notifications WHERE id = ?', [Number(notifId)]);
   return mapNotification(row);
 }
 
-export function markNotificationRead(notifId) {
-  getDb().prepare('UPDATE notifications SET is_read = 1 WHERE id = ?').run(Number(notifId));
+export async function markNotificationRead(notifId) {
+  await execute('UPDATE notifications SET is_read = 1 WHERE id = ?', [Number(notifId)]);
 }
 
-export function markAllNotificationsRead(userId) {
-  getDb().prepare('UPDATE notifications SET is_read = 1 WHERE user_id = ?').run(Number(userId));
+export async function markAllNotificationsRead(userId) {
+  await execute('UPDATE notifications SET is_read = 1 WHERE user_id = ?', [Number(userId)]);
 }
 
 // --- OTP Records ---
-export function getOtpRecord(phone) {
-  const row = getDb().prepare('SELECT * FROM otp_records WHERE phone = ?').get(String(phone));
+export async function getOtpRecord(phone) {
+  const row = await queryOne('SELECT * FROM otp_records WHERE phone = ?', [String(phone)]);
   if (!row) return null;
   return {
     phone: row.phone,
     otpHash: row.otp_hash,
-    createdAt: row.created_at,
-    attempts: row.attempts,
+    createdAt: Number(row.created_at),
+    attempts: Number(row.attempts),
     used: Boolean(row.used)
   };
 }
 
-export function upsertOtpRecord(phone, { otpHash, createdAt, attempts = 0, used = false }) {
-  getDb()
-    .prepare(
-      `
+export async function upsertOtpRecord(phone, { otpHash, createdAt, attempts = 0, used = false }) {
+  await execute(
+    `
     INSERT INTO otp_records (phone, otp_hash, created_at, attempts, used)
     VALUES (?, ?, ?, ?, ?)
     ON CONFLICT(phone) DO UPDATE SET
@@ -1460,68 +1915,156 @@ export function upsertOtpRecord(phone, { otpHash, createdAt, attempts = 0, used 
       created_at = excluded.created_at,
       attempts = excluded.attempts,
       used = excluded.used
-  `
-    )
-    .run(String(phone), otpHash, createdAt, attempts, used ? 1 : 0);
+  `,
+    [String(phone), otpHash, createdAt, attempts, used ? 1 : 0]
+  );
 }
 
-export function updateOtpRecordState(phone, attempts, used) {
-  getDb()
-    .prepare('UPDATE otp_records SET attempts = ?, used = ? WHERE phone = ?')
-    .run(attempts, used ? 1 : 0, String(phone));
+export async function updateOtpRecordState(phone, attempts, used) {
+  await execute('UPDATE otp_records SET attempts = ?, used = ? WHERE phone = ?', [
+    attempts,
+    used ? 1 : 0,
+    String(phone)
+  ]);
 }
 
-export function deleteOtpRecord(phone) {
-  getDb().prepare('DELETE FROM otp_records WHERE phone = ?').run(String(phone));
+export async function deleteOtpRecord(phone) {
+  await execute('DELETE FROM otp_records WHERE phone = ?', [String(phone)]);
 }
 
-// --- Escalations ---
-export function createEscalation({ ticket_id, user_id, batch_id = null, issue_topic, query_text }) {
+// --- Escalations & Assist Logs ---
+export async function createEscalation({ ticket_id, user_id, batch_id = null, issue_topic, query_text }) {
   const nowIso = new Date().toISOString();
-  getDb()
-    .prepare(
-      `
+  await execute(
+    `
     INSERT INTO escalations (ticket_id, user_id, batch_id, issue_topic, query_text, created_at)
     VALUES (?, ?, ?, ?, ?, ?)
-  `
-    )
-    .run(
+  `,
+    [
       ticket_id,
       Number(user_id),
       batch_id ? Number(batch_id) : null,
       issue_topic || 'Post-Harvest Escalation',
       query_text || '',
       nowIso
-    );
+    ]
+  );
 }
 
-// --- System Counts ---
-export function getSystemCounts() {
-  const conn = getDb();
-  const totalUsers = conn.prepare('SELECT COUNT(*) AS cnt FROM users').get().cnt;
-  const totalBatches = conn.prepare('SELECT COUNT(*) AS cnt FROM batches').get().cnt;
-  const activeBatches = conn
-    .prepare("SELECT COUNT(*) AS cnt FROM batches WHERE status = 'active'")
-    .get().cnt;
-  const totalClusters = conn.prepare('SELECT COUNT(*) AS cnt FROM clusters').get().cnt;
-  const marketPrices = conn.prepare('SELECT COUNT(*) AS cnt FROM market_prices').get().cnt;
-  const notifications = conn.prepare('SELECT COUNT(*) AS cnt FROM notifications').get().cnt;
-  const unresolvedErrors = conn
-    .prepare('SELECT COUNT(*) AS cnt FROM error_logs WHERE resolved = 0')
-    .get().cnt;
+export async function createAssistLog({
+  user_id,
+  batch_id = null,
+  language = 'en',
+  query_text,
+  answer_text,
+  escalated = false
+}) {
+  const nowIso = new Date().toISOString();
+  const id = await insertAndGetId(
+    `
+    INSERT INTO assist_logs (user_id, batch_id, language, query_text, answer_text, escalated, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+  `,
+    [
+      Number(user_id),
+      batch_id ? Number(batch_id) : null,
+      language === 'hi' ? 'hi' : 'en',
+      String(query_text || '').slice(0, 1000),
+      String(answer_text || '').slice(0, 4000),
+      escalated ? 1 : 0,
+      nowIso
+    ]
+  );
+  return { id, created_at: nowIso };
+}
+
+export async function listAssistLogsForUser(userId, limit = 20) {
+  const safeLimit = Math.max(1, Math.min(50, Number(limit) || 20));
+  return queryAll(
+    'SELECT * FROM assist_logs WHERE user_id = ? ORDER BY id DESC LIMIT ?',
+    [Number(userId), safeLimit]
+  );
+}
+
+// --- System Counts & Database Overview ---
+export async function getSystemCounts() {
+  const [
+    usersRow,
+    batchesRow,
+    activeBatchesRow,
+    clustersRow,
+    marketRow,
+    notifRow,
+    errRow,
+    loginsRow
+  ] = await Promise.all([
+    queryOne('SELECT COUNT(*) AS cnt FROM users'),
+    queryOne('SELECT COUNT(*) AS cnt FROM batches'),
+    queryOne("SELECT COUNT(*) AS cnt FROM batches WHERE status = 'active'"),
+    queryOne('SELECT COUNT(*) AS cnt FROM clusters'),
+    queryOne('SELECT COUNT(*) AS cnt FROM market_prices'),
+    queryOne('SELECT COUNT(*) AS cnt FROM notifications'),
+    queryOne('SELECT COUNT(*) AS cnt FROM error_logs WHERE resolved = 0'),
+    queryOne('SELECT COUNT(*) AS cnt FROM login_history')
+  ]);
+
   return {
-    totalUsers,
-    totalBatches,
-    activeBatches,
-    totalClusters,
-    marketPrices,
-    notifications,
-    unresolvedErrors
+    totalUsers: Number(usersRow?.cnt || 0),
+    totalBatches: Number(batchesRow?.cnt || 0),
+    activeBatches: Number(activeBatchesRow?.cnt || 0),
+    totalClusters: Number(clustersRow?.cnt || 0),
+    marketPrices: Number(marketRow?.cnt || 0),
+    notifications: Number(notifRow?.cnt || 0),
+    unresolvedErrors: Number(errRow?.cnt || 0),
+    loginEvents: Number(loginsRow?.cnt || 0)
+  };
+}
+
+export async function getDatabaseOverview({ includeLoginHistory = true } = {}) {
+  const status = await getDatabaseStatus();
+  const tableResults = await Promise.all(
+    SCHEMA_TABLES_META.map(async (meta) => {
+      const row = await queryOne(`SELECT COUNT(*) AS cnt FROM ${meta.name}`);
+      return {
+        ...meta,
+        row_count: Number(row?.cnt || 0)
+      };
+    })
+  );
+
+  const recentLogins = includeLoginHistory ? await listLoginHistory(15) : [];
+
+  return {
+    engine: status,
+    total_tables: tableResults.length,
+    total_records: tableResults.reduce((sum, t) => sum + t.row_count, 0),
+    tables: tableResults,
+    recent_logins: recentLogins
   };
 }
 
 // --- Error Logs & Diagnostics ---
-export function insertErrorLog({
+function mapErrorLog(row) {
+  if (!row) return null;
+  return {
+    id: Number(row.id),
+    timestamp: row.timestamp,
+    source: row.source,
+    severity: row.severity,
+    module: row.module,
+    method: row.method,
+    endpoint: row.endpoint,
+    status_code:
+      row.status_code !== null && row.status_code !== undefined ? Number(row.status_code) : null,
+    message: row.message,
+    root_cause: row.root_cause,
+    recommended_fix: row.recommended_fix,
+    resolved: Boolean(row.resolved),
+    resolved_at: row.resolved_at
+  };
+}
+
+export async function insertErrorLog({
   source = 'backend',
   severity = 'error',
   module = 'api',
@@ -1532,18 +2075,15 @@ export function insertErrorLog({
   root_cause = null,
   recommended_fix = null
 }) {
-  const conn = getDb();
   const nowIso = new Date().toISOString();
-  const info = conn
-    .prepare(
-      `
+  const newId = await insertAndGetId(
+    `
       INSERT INTO error_logs (
         timestamp, source, severity, module, method, endpoint, status_code,
         message, root_cause, recommended_fix, resolved, resolved_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL)
-    `
-    )
-    .run(
+    `,
+    [
       nowIso,
       String(source).slice(0, 32),
       String(severity).slice(0, 20),
@@ -1554,61 +2094,40 @@ export function insertErrorLog({
       String(message || 'Unexpected error').slice(0, 500),
       root_cause ? String(root_cause).slice(0, 500) : null,
       recommended_fix ? String(recommended_fix).slice(0, 500) : null
-    );
+    ]
+  );
 
-  // Retain latest 300 logs to keep SQLite compact
-  conn
-    .prepare(
-      'DELETE FROM error_logs WHERE id NOT IN (SELECT id FROM error_logs ORDER BY id DESC LIMIT 300)'
-    )
-    .run();
+  // Retain latest 300 logs
+  await execute(
+    'DELETE FROM error_logs WHERE id NOT IN (SELECT id FROM error_logs ORDER BY id DESC LIMIT 300)'
+  );
 
-  return getErrorLogById(Number(info.lastInsertRowid));
+  return getErrorLogById(newId);
 }
 
-function mapErrorLog(row) {
-  if (!row) return null;
-  return {
-    id: row.id,
-    timestamp: row.timestamp,
-    source: row.source,
-    severity: row.severity,
-    module: row.module,
-    method: row.method,
-    endpoint: row.endpoint,
-    status_code: row.status_code,
-    message: row.message,
-    root_cause: row.root_cause,
-    recommended_fix: row.recommended_fix,
-    resolved: Boolean(row.resolved),
-    resolved_at: row.resolved_at
-  };
-}
-
-export function getErrorLogById(id) {
-  const row = getDb().prepare('SELECT * FROM error_logs WHERE id = ?').get(Number(id));
+export async function getErrorLogById(id) {
+  const row = await queryOne('SELECT * FROM error_logs WHERE id = ?', [Number(id)]);
   return mapErrorLog(row);
 }
 
-export function listErrorLogs({ limit = 50, includeResolved = true } = {}) {
+export async function listErrorLogs({ limit = 50, includeResolved = true } = {}) {
   const safeLimit = Math.max(1, Math.min(200, Number(limit) || 50));
   const where = includeResolved ? '' : 'WHERE resolved = 0';
-  return getDb()
-    .prepare(`SELECT * FROM error_logs ${where} ORDER BY id DESC LIMIT ?`)
-    .all(safeLimit)
-    .map(mapErrorLog);
+  const rows = await queryAll(`SELECT * FROM error_logs ${where} ORDER BY id DESC LIMIT ?`, [safeLimit]);
+  return rows.map(mapErrorLog);
 }
 
-export function resolveErrorLog(id) {
+export async function resolveErrorLog(id) {
   const nowIso = new Date().toISOString();
-  const info = getDb()
-    .prepare('UPDATE error_logs SET resolved = 1, resolved_at = ? WHERE id = ?')
-    .run(nowIso, Number(id));
+  const info = await execute('UPDATE error_logs SET resolved = 1, resolved_at = ? WHERE id = ?', [
+    nowIso,
+    Number(id)
+  ]);
   return info.changes > 0;
 }
 
-export function clearResolvedErrorLogs() {
-  const info = getDb().prepare('DELETE FROM error_logs WHERE resolved = 1').run();
+export async function clearResolvedErrorLogs() {
+  const info = await execute('DELETE FROM error_logs WHERE resolved = 1');
   return info.changes;
 }
 
@@ -1621,35 +2140,35 @@ function mapDiagnosticRun(row) {
     results = [];
   }
   return {
-    id: row.id,
+    id: Number(row.id),
     run_id: row.run_id,
-    triggered_by_user_id: row.triggered_by_user_id,
+    triggered_by_user_id:
+      row.triggered_by_user_id !== null && row.triggered_by_user_id !== undefined
+        ? Number(row.triggered_by_user_id)
+        : null,
     scope: row.scope,
     status: row.status,
-    total_checks: row.total_checks,
-    passed_checks: row.passed_checks,
-    warning_checks: row.warning_checks,
-    failed_checks: row.failed_checks,
-    duration_ms: row.duration_ms,
+    total_checks: Number(row.total_checks),
+    passed_checks: Number(row.passed_checks),
+    warning_checks: Number(row.warning_checks),
+    failed_checks: Number(row.failed_checks),
+    duration_ms: Number(row.duration_ms),
     results,
     created_at: row.created_at
   };
 }
 
-export function insertDiagnosticRun(run) {
+export async function insertDiagnosticRun(run) {
   const nowIso = new Date().toISOString();
-  const conn = getDb();
-  const info = conn
-    .prepare(
-      `
+  const newId = await insertAndGetId(
+    `
       INSERT INTO diagnostic_runs (
         run_id, triggered_by_user_id, scope, status, total_checks,
         passed_checks, warning_checks, failed_checks, duration_ms,
         results_json, created_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `
-    )
-    .run(
+    `,
+    [
       run.run_id,
       run.triggered_by_user_id ? Number(run.triggered_by_user_id) : null,
       run.scope,
@@ -1661,25 +2180,19 @@ export function insertDiagnosticRun(run) {
       run.duration_ms,
       JSON.stringify(run.results || []),
       nowIso
-    );
-
-  // Retain latest 50 diagnostic runs
-  conn
-    .prepare(
-      'DELETE FROM diagnostic_runs WHERE id NOT IN (SELECT id FROM diagnostic_runs ORDER BY id DESC LIMIT 50)'
-    )
-    .run();
-
-  return mapDiagnosticRun(
-    conn.prepare('SELECT * FROM diagnostic_runs WHERE id = ?').get(Number(info.lastInsertRowid))
+    ]
   );
+
+  await execute(
+    'DELETE FROM diagnostic_runs WHERE id NOT IN (SELECT id FROM diagnostic_runs ORDER BY id DESC LIMIT 50)'
+  );
+
+  const row = await queryOne('SELECT * FROM diagnostic_runs WHERE id = ?', [newId]);
+  return mapDiagnosticRun(row);
 }
 
-export function listDiagnosticRuns(limit = 15) {
+export async function listDiagnosticRuns(limit = 15) {
   const safeLimit = Math.max(1, Math.min(50, Number(limit) || 15));
-  return getDb()
-    .prepare('SELECT * FROM diagnostic_runs ORDER BY id DESC LIMIT ?')
-    .all(safeLimit)
-    .map(mapDiagnosticRun);
+  const rows = await queryAll('SELECT * FROM diagnostic_runs ORDER BY id DESC LIMIT ?', [safeLimit]);
+  return rows.map(mapDiagnosticRun);
 }
-
