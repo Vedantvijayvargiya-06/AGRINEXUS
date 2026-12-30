@@ -14,15 +14,19 @@ import {
   DEMO_MODE,
   DEMO_OTP_PHONES,
   OTP_EXPIRY_SECONDS,
+  JWT_ACCESS_TOKEN_EXPIRE_MINUTES,
   IS_PRODUCTION,
   RATE_LIMIT_AUTH_PER_MINUTE,
   isDemoOtpDisplayEnabled
 } from '../config.js';
 import {
   HttpError,
+  AUTH_SESSION_COOKIE_NAME,
   hashPassword,
   verifyPassword,
   createAccessToken,
+  decodeAccessToken,
+  extractRequestAuthToken,
   generateOtp,
   verifyOtp,
   deliverOtp,
@@ -66,6 +70,27 @@ function formatUser(user) {
     locality: user.locality,
     language_preference: user.language_preference
   };
+}
+
+function getAuthSessionCookieOptions(req) {
+  const secureCookie = shouldUseSecureCookie(req);
+  return {
+    httpOnly: true,
+    secure: secureCookie,
+    sameSite: secureCookie ? 'none' : 'lax',
+    path: '/api'
+  };
+}
+
+function setAuthSessionCookie(req, res, accessToken) {
+  res.cookie(AUTH_SESSION_COOKIE_NAME, accessToken, {
+    ...getAuthSessionCookieOptions(req),
+    maxAge: JWT_ACCESS_TOKEN_EXPIRE_MINUTES * 60 * 1000
+  });
+}
+
+function clearAuthSessionCookie(req, res) {
+  res.clearCookie(AUTH_SESSION_COOKIE_NAME, getAuthSessionCookieOptions(req));
 }
 
 function normalizePhone(phone) {
@@ -128,6 +153,7 @@ router.post('/admin-setup', (req, res, next) => {
     }
 
     const accessToken = createAccessToken(claimedAdmin.id, claimedAdmin.role);
+    setAuthSessionCookie(req, res, accessToken);
     return res.json({
       message: 'Initial administrator password configured successfully.',
       access_token: accessToken,
@@ -259,6 +285,7 @@ router.post('/login-otp', (req, res, next) => {
 
     updateUserAuthState(user.id, 0, null);
     const accessToken = createAccessToken(user.id, user.role);
+    setAuthSessionCookie(req, res, accessToken);
     return res.json({
       access_token: accessToken,
       token_type: 'bearer',
@@ -318,6 +345,7 @@ router.post('/login-password', (req, res, next) => {
 
     updateUserAuthState(user.id, 0, null);
     const accessToken = createAccessToken(user.id, user.role);
+    setAuthSessionCookie(req, res, accessToken);
     return res.json({
       access_token: accessToken,
       token_type: 'bearer',
@@ -379,6 +407,7 @@ router.post('/setup-password-with-otp', (req, res, next) => {
     updateUserPassword(user.id, hashPassword(validPassword));
 
     const accessToken = createAccessToken(user.id, user.role);
+    setAuthSessionCookie(req, res, accessToken);
     return res.json({
       message: 'Password configured successfully. Signed in.',
       access_token: accessToken,
@@ -417,6 +446,7 @@ router.post('/demo-switch', (req, res, next) => {
     }
 
     const accessToken = createAccessToken(user.id, user.role);
+    setAuthSessionCookie(req, res, accessToken);
     return res.json({
       access_token: accessToken,
       token_type: 'bearer',
@@ -475,6 +505,7 @@ router.post('/signup', (req, res, next) => {
     });
 
     const accessToken = createAccessToken(newUser.id, newUser.role);
+    setAuthSessionCookie(req, res, accessToken);
     return res.status(201).json({
       message: 'User registered successfully',
       access_token: accessToken,
@@ -794,6 +825,7 @@ router.post('/google/session', (req, res, next) => {
     }
 
     const accessToken = createAccessToken(user.id, user.role);
+    setAuthSessionCookie(req, res, accessToken);
     return res.json({
       access_token: accessToken,
       token_type: 'bearer',
@@ -802,6 +834,37 @@ router.post('/google/session', (req, res, next) => {
   } catch (err) {
     next(err);
   }
+});
+
+router.get('/session', (req, res) => {
+  const token = extractRequestAuthToken(req);
+  if (!token) {
+    return res.json({ authenticated: false, user: null });
+  }
+  try {
+    const payload = decodeAccessToken(token);
+    const userId = parseInt(payload.sub || '0', 10);
+    const user = Number.isInteger(userId) && userId > 0 ? getUserById(userId) : null;
+    const now = new Date();
+    if (!user || !user.is_approved || (user.locked_until && user.locked_until > now)) {
+      clearAuthSessionCookie(req, res);
+      return res.json({ authenticated: false, user: null });
+    }
+    return res.json({
+      authenticated: true,
+      access_token: token,
+      token_type: 'bearer',
+      user: formatUser(user)
+    });
+  } catch {
+    clearAuthSessionCookie(req, res);
+    return res.json({ authenticated: false, user: null });
+  }
+});
+
+router.post('/logout', (req, res) => {
+  clearAuthSessionCookie(req, res);
+  return res.json({ message: 'Signed out successfully.' });
 });
 
 router.get('/me', requireAuth, (req, res) => {

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, Suspense, lazy } from 'react';
+import React, { useState, useEffect, useRef, useCallback, Suspense, lazy } from 'react';
 import { useAuth } from './context/AuthContext';
 import { useLanguage } from './context/LanguageContext';
 import { apiFetch } from './utils/api';
@@ -29,6 +29,16 @@ function ViewFallback() {
   );
 }
 
+const VALID_TABS = new Set([
+  'dashboard',
+  'simulator',
+  'pooling',
+  'market',
+  'reports',
+  'admin',
+  'diagnostics'
+]);
+
 function getDefaultTabForRole(role) {
   switch (role) {
     case 'fpo_admin':
@@ -40,6 +50,23 @@ function getDefaultTabForRole(role) {
     default:
       return 'dashboard';
   }
+}
+
+function isTabAllowedForRole(tab, role) {
+  if (!VALID_TABS.has(tab)) return false;
+  if (tab === 'reports') return role === 'fpo_admin' || role === 'admin';
+  if (tab === 'admin' || tab === 'diagnostics') return role === 'admin';
+  return true;
+}
+
+function getTabFromHash(role) {
+  if (typeof window === 'undefined') return null;
+  const raw = String(window.location.hash || '')
+    .replace(/^#\/?/, '')
+    .split('?')[0]
+    .trim()
+    .toLowerCase();
+  return isTabAllowedForRole(raw, role) ? raw : null;
 }
 
 export default function App() {
@@ -94,6 +121,79 @@ export default function App() {
       .catch((err) => console.error('Failed to load notifs:', err));
   };
 
+  const hasOpenModal =
+    isAddBatchOpen ||
+    Boolean(selectedTwinBatchId) ||
+    Boolean(selectedDecisionBatchId) ||
+    isAssistOpen ||
+    isNotifsOpen;
+
+  const modalStateRef = useRef({ hasOpenModal: false, activeTab: 'dashboard' });
+  modalStateRef.current = { hasOpenModal, activeTab };
+
+  const navigateToTab = useCallback(
+    (nextTab) => {
+      if (!isTabAllowedForRole(nextTab, currentUser?.role)) return;
+      setActiveTab(nextTab);
+      if (typeof window !== 'undefined') {
+        const stateObj = { agrinexusAuth: true, tab: nextTab };
+        const hashUrl = `#/${nextTab}`;
+        if (window.history.state?.agrinexusModal) {
+          window.history.replaceState(stateObj, '', hashUrl);
+        } else if (window.location.hash !== hashUrl) {
+          window.history.pushState(stateObj, '', hashUrl);
+        }
+      }
+    },
+    [currentUser?.role]
+  );
+
+  // Push a clean history entry whenever a modal/drawer opens so mobile Back closes it first
+  useEffect(() => {
+    if (!token || !currentUser?.id || !hasOpenModal || typeof window === 'undefined') return;
+    if (!window.history.state?.agrinexusModal) {
+      window.history.pushState(
+        { agrinexusAuth: true, agrinexusModal: true, tab: activeTab },
+        '',
+        `#/${activeTab}`
+      );
+    }
+  }, [hasOpenModal, token, currentUser?.id, activeTab]);
+
+  // Handle browser Back / Forward cleanly without throwing logged-in users back to Login
+  useEffect(() => {
+    if (!token || !currentUser?.id || typeof window === 'undefined') return;
+
+    const handlePopState = (event) => {
+      if (modalStateRef.current.hasOpenModal) {
+        setIsAddBatchOpen(false);
+        setSelectedTwinBatchId(null);
+        setSelectedDecisionBatchId(null);
+        setIsAssistOpen(false);
+        setIsNotifsOpen(false);
+        return;
+      }
+
+      const defaultTab = getDefaultTabForRole(currentUser.role);
+      if (event.state?.agrinexusGuard) {
+        // Keep the user inside the app instead of backing out to the Login screen
+        setActiveTab(defaultTab);
+        window.history.pushState({ agrinexusAuth: true, tab: defaultTab }, '', `#/${defaultTab}`);
+        return;
+      }
+
+      const stateTab =
+        typeof event.state?.tab === 'string' && isTabAllowedForRole(event.state.tab, currentUser.role)
+          ? event.state.tab
+          : null;
+      const targetTab = stateTab || getTabFromHash(currentUser.role) || defaultTab;
+      setActiveTab(targetTab);
+    };
+
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, [token, currentUser?.id, currentUser?.role]);
+
   useEffect(() => {
     if (!token || !currentUser?.id) {
       setBatches([]);
@@ -101,7 +201,24 @@ export default function App() {
       setActiveTab('dashboard');
       return;
     }
-    setActiveTab(getDefaultTabForRole(currentUser.role));
+
+    const defaultTab = getDefaultTabForRole(currentUser.role);
+    const initialTab = getTabFromHash(currentUser.role) || defaultTab;
+    setActiveTab(initialTab);
+
+    if (typeof window !== 'undefined' && !window.history.state?.agrinexusAuth) {
+      window.history.replaceState(
+        { agrinexusAuth: true, agrinexusGuard: true, tab: defaultTab },
+        '',
+        `#/${defaultTab}`
+      );
+      window.history.pushState(
+        { agrinexusAuth: true, tab: initialTab },
+        '',
+        `#/${initialTab}`
+      );
+    }
+
     setLoading(true);
     fetchBatches();
     fetchNotifications();
@@ -128,7 +245,7 @@ export default function App() {
 
   const handleOpenSimulatorFromBatch = (batch) => {
     setSimulatorInitialBatch(batch);
-    setActiveTab('simulator');
+    navigateToTab('simulator');
   };
 
   const unreadCount = notifications.filter(n => !n.is_read).length;
@@ -159,7 +276,7 @@ export default function App() {
         {/* Top Navigation */}
         <Header
           activeTab={activeTab}
-          setActiveTab={setActiveTab}
+          setActiveTab={navigateToTab}
           unreadNotifsCount={unreadCount}
           onOpenNotifs={() => setIsNotifsOpen(true)}
           onOpenAssist={() => setIsAssistOpen(true)}
@@ -199,7 +316,7 @@ export default function App() {
             )}
 
             {activeTab === 'admin' && (
-              <AdminConsoleView onOpenDiagnostics={() => setActiveTab('diagnostics')} />
+              <AdminConsoleView onOpenDiagnostics={() => navigateToTab('diagnostics')} />
             )}
 
             {activeTab === 'diagnostics' && currentUser?.role === 'admin' && (

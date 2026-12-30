@@ -41,9 +41,39 @@ function enrichUser(user) {
 export function AuthProvider({ children }) {
   const [currentUser, setCurrentUser] = useState(null);
   const [token, setToken] = useState('');
-  const [authInitialized, setAuthInitialized] = useState(true);
+  const [authInitialized, setAuthInitialized] = useState(false);
   const [isLoginModalOpen, setIsLoginModalOpen] = useState(false);
   const [error, setError] = useState('');
+
+  const establishSession = (accessToken, user) => {
+    setToken(accessToken);
+    setAuthToken(accessToken);
+    setCurrentUser(enrichUser(user));
+  };
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await apiFetch('/api/auth/session', { credentials: 'include' });
+        if (res.ok && !cancelled) {
+          const data = await res.json().catch(() => null);
+          if (data?.authenticated && data?.access_token && data?.user) {
+            establishSession(data.access_token, data.user);
+          }
+        }
+      } catch {
+        // Offline or unreachable — user stays on login screen until connected
+      } finally {
+        if (!cancelled) {
+          setAuthInitialized(true);
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
     const handleUnauthorized = () => {
@@ -54,12 +84,6 @@ export function AuthProvider({ children }) {
     window.addEventListener('agrinexus:unauthorized', handleUnauthorized);
     return () => window.removeEventListener('agrinexus:unauthorized', handleUnauthorized);
   }, []);
-
-  const establishSession = (accessToken, user) => {
-    setToken(accessToken);
-    setAuthToken(accessToken);
-    setCurrentUser(enrichUser(user));
-  };
 
   const loginWithPassword = async (email, password) => {
     setError('');
@@ -187,9 +211,13 @@ export function AuthProvider({ children }) {
   };
 
   const logout = () => {
+    apiFetch('/api/auth/logout', { method: 'POST', credentials: 'include' }).catch(() => {});
     clearAuthToken();
     setToken('');
     setCurrentUser(null);
+    if (typeof window !== 'undefined' && window.location.hash.startsWith('#/')) {
+      window.history.replaceState(null, '', window.location.pathname + window.location.search);
+    }
   };
 
   return (

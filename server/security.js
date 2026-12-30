@@ -17,6 +17,20 @@ import {
   updateOtpRecordState,
   deleteOtpRecord
 } from './store.js';
+import { parseCookieHeader } from './services/googleOAuth.js';
+
+export const AUTH_SESSION_COOKIE_NAME = 'agrinexus_session';
+
+export function extractRequestAuthToken(req) {
+  const authHeader = req?.headers?.authorization || '';
+  if (authHeader.startsWith('Bearer ')) {
+    const bearer = authHeader.slice(7).trim();
+    if (bearer) return bearer;
+  }
+  const cookies = parseCookieHeader(req?.headers?.cookie);
+  const cookieToken = cookies[AUTH_SESSION_COOKIE_NAME];
+  return typeof cookieToken === 'string' && cookieToken.trim() ? cookieToken.trim() : '';
+}
 
 export class HttpError extends Error {
   constructor(status, detail) {
@@ -196,16 +210,12 @@ export function checkRateLimit(key, maxRequests, windowSeconds = 60) {
 
 export function requireAuth(req, res, next) {
   try {
-    const authHeader = req.headers.authorization || '';
-    if (!authHeader.startsWith('Bearer ')) {
+    const token = extractRequestAuthToken(req);
+    if (!token) {
       return res
         .status(401)
         .set('WWW-Authenticate', 'Bearer')
-        .json({ detail: 'Authentication required. Please provide a valid Bearer token.' });
-    }
-    const token = authHeader.slice(7).trim();
-    if (!token) {
-      return res.status(401).json({ detail: 'Authentication token missing' });
+        .json({ detail: 'Authentication required. Please sign in again.' });
     }
     const payload = decodeAccessToken(token);
     const userId = parseInt(payload.sub || '0', 10);

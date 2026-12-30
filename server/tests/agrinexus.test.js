@@ -1539,6 +1539,75 @@ test('Harvest categories, live_only market feed (no demo seed), category filter,
   }
 });
 
+test('Auth session cookie persists across page reloads and clears on explicit logout', async () => {
+  resetRateLimits();
+  const prevDemoOtp = process.env.DEMO_OTP_DISPLAY_ENABLED;
+  process.env.DEMO_OTP_DISPLAY_ENABLED = 'true';
 
+  const dbPath = tempDbPath('agrinexus-session-cookie');
+  const { server, baseUrl } = await startServer(dbPath);
 
+  try {
+    // 1. Unauthenticated /api/auth/session returns authenticated: false cleanly (HTTP 200)
+    const anonSessRes = await fetch(`${baseUrl}/api/auth/session`);
+    assert.equal(anonSessRes.status, 200);
+    const anonSess = await anonSessRes.json();
+    assert.equal(anonSess.authenticated, false);
+    assert.equal(anonSess.user, null);
 
+    // 2. Sign in via Demo OTP and capture HttpOnly agrinexus_session cookie
+    const otpReq = await (
+      await fetch(`${baseUrl}/api/auth/request-otp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ phone: '9876543210' })
+      })
+    ).json();
+
+    const loginRes = await fetch(`${baseUrl}/api/auth/login-otp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phone: '9876543210', otp: otpReq.demo_otp })
+    });
+    assert.equal(loginRes.status, 200);
+
+    const setCookies = loginRes.headers.getSetCookie ? loginRes.headers.getSetCookie() : [];
+    const sessionSetCookie = setCookies.find((c) => c.startsWith('agrinexus_session='));
+    assert.ok(sessionSetCookie, 'Expected agrinexus_session Set-Cookie header');
+    assert.match(sessionSetCookie, /HttpOnly/i);
+    assert.match(sessionSetCookie, /Path=\/api/i);
+    const sessionCookiePair = sessionSetCookie.split(';')[0];
+
+    // 3. Simulated page reload: call GET /api/auth/session with cookie only (no Bearer header)
+    const restoredRes = await fetch(`${baseUrl}/api/auth/session`, {
+      headers: { Cookie: sessionCookiePair }
+    });
+    assert.equal(restoredRes.status, 200);
+    const restored = await restoredRes.json();
+    assert.equal(restored.authenticated, true);
+    assert.ok(restored.access_token);
+    assert.equal(restored.user.phone, '9876543210');
+
+    // 4. Protected API accepts HttpOnly cookie directly as well
+    const batchesRes = await fetch(`${baseUrl}/api/batches`, {
+      headers: { Cookie: sessionCookiePair }
+    });
+    assert.equal(batchesRes.status, 200);
+
+    // 5. Logout clears cookie cleanly
+    const logoutRes = await fetch(`${baseUrl}/api/auth/logout`, {
+      method: 'POST',
+      headers: { Cookie: sessionCookiePair }
+    });
+    assert.equal(logoutRes.status, 200);
+    const clearedSetCookies = logoutRes.headers.getSetCookie ? logoutRes.headers.getSetCookie() : [];
+    const clearedCookie = clearedSetCookies.find((c) => c.startsWith('agrinexus_session='));
+    assert.ok(clearedCookie, 'Expected logout to clear agrinexus_session cookie');
+    assert.match(clearedCookie, /Expires=Thu, 01 Jan 1970|Max-Age=0/i);
+  } finally {
+    if (prevDemoOtp === undefined) delete process.env.DEMO_OTP_DISPLAY_ENABLED;
+    else process.env.DEMO_OTP_DISPLAY_ENABLED = prevDemoOtp;
+    await stopServer(server);
+    cleanupDbFiles(dbPath);
+  }
+});
