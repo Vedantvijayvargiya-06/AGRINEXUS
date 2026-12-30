@@ -92,3 +92,38 @@ export async function fetchCurrentLocation({ lang = 'en', timeoutMs = 10000 } = 
     weather_source: null
   };
 }
+
+export async function fetchTemperatureForLocality(locality, { lang = 'en' } = {}) {
+  const query = String(locality || '').trim();
+  if (query.length < 2) {
+    throw new Error(
+      lang === 'hi'
+        ? 'पहले कम से कम 2 अक्षर का शहर या गांव का नाम लिखें।'
+        : 'Enter a locality name (at least 2 characters) first.'
+    );
+  }
+  const res = await apiFetch(`/api/location/weather?locality=${encodeURIComponent(query)}`);
+  if (!res.ok) {
+    const errData = await res.json().catch(() => ({}));
+    throw new Error(
+      errData.detail ||
+        (lang === 'hi'
+          ? 'उस क्षेत्र का लाइव तापमान नहीं मिल सका।'
+          : 'Could not fetch live temperature for this location.')
+    );
+  }
+  const data = await res.json();
+  if (typeof data?.temperature_c !== 'number' || !Number.isFinite(data.temperature_c)) {
+    throw new Error(
+      lang === 'hi'
+        ? 'इस लोकेशन का लाइव तापमान अभी उपलब्ध नहीं है। मैनुअल चुनें।'
+        : 'Live temperature is unavailable for this area right now. Switch to Manual.'
+    );
+  }
+  return {
+    locality: data.locality || query,
+    label: data.label || query,
+    temperature_c: data.temperature_c,
+    weather_source: data.weather_source || 'open_meteo'
+  };
+}

@@ -7,6 +7,7 @@ const CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes
 const MAX_CACHE_ENTRIES = 500;
 const NOMINATIM_REVERSE_URL = 'https://nominatim.openstreetmap.org/reverse';
 const OPEN_METEO_URL = 'https://api.open-meteo.com/v1/forecast';
+const OPEN_METEO_GEOCODE_URL = 'https://geocoding-api.open-meteo.com/v1/search';
 const reverseCache = new Map();
 
 function pruneCache() {
@@ -116,6 +117,31 @@ async function fetchOpenMeteoTemperature(lat, lng, signal) {
   return parsed;
 }
 
+async function fetchOpenMeteoGeocode(name, signal) {
+  const url = new URL(OPEN_METEO_GEOCODE_URL);
+  url.searchParams.set('name', name);
+  url.searchParams.set('count', '1');
+  url.searchParams.set('language', 'en');
+  url.searchParams.set('format', 'json');
+
+  const upstream = await fetch(url.toString(), {
+    signal,
+    headers: { Accept: 'application/json' }
+  });
+  if (!upstream.ok) return null;
+  const data = await upstream.json().catch(() => null);
+  const first = Array.isArray(data?.results) ? data.results[0] : null;
+  if (!first || !Number.isFinite(Number(first.latitude)) || !Number.isFinite(Number(first.longitude))) {
+    return null;
+  }
+  return {
+    name: String(first.name || name).trim(),
+    admin1: String(first.admin1 || '').trim(),
+    lat: Number(first.latitude),
+    lng: Number(first.longitude)
+  };
+}
+
 export function resetLocationCache() {
   reverseCache.clear();
 }
@@ -145,7 +171,7 @@ router.get('/reverse', async (req, res, next) => {
       throw new HttpError(400, 'Valid latitude (-90 to 90) and longitude (-180 to 180) are required.');
     }
 
-    const cacheKey = `${lat.toFixed(3)},${lng.toFixed(3)}`;
+    const cacheKey = `rev:${lat.toFixed(3)},${lng.toFixed(3)}`;
     const cached = reverseCache.get(cacheKey);
     if (cached && cached.expiresAt > Date.now()) {
       return res.json(cached.value);
@@ -169,6 +195,67 @@ router.get('/reverse', async (req, res, next) => {
 
     const payload = formatReverseGeocodeResult(geoData, lat, lng, tempC);
     if (payload.source === 'nominatim' || payload.weather_source === 'open_meteo') {
+      pruneCache();
+      reverseCache.set(cacheKey, {
+        value: payload,
+        expiresAt: Date.now() + CACHE_TTL_MS
+      });
+    }
+
+    return res.json(payload);
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.get('/weather', async (req, res, next) => {
+  try {
+    const clientIp = req.ip || 'unknown';
+    checkRateLimit(`location_weather:${clientIp}`, 20, 60);
+
+    const rawLocality = String(req.query?.locality || req.query?.city || '').trim();
+    if (rawLocality.length < 2 || rawLocality.length > 100) {
+      throw new HttpError(400, 'Please provide a valid locality name (2 to 100 characters).');
+    }
+
+    const searchName = rawLocality.split(',')[0].trim().slice(0, 80);
+    const cacheKey = `wx:${searchName.toLowerCase()}`;
+    const cached = reverseCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return res.json(cached.value);
+    }
+
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 6000);
+    let place = null;
+    let tempC = null;
+
+    try {
+      place = await fetchOpenMeteoGeocode(searchName, controller.signal);
+      if (place) {
+        tempC = await fetchOpenMeteoTemperature(place.lat, place.lng, controller.signal);
+      }
+    } catch {
+      // Upstream failure falls through to honest null temperature response
+    } finally {
+      clearTimeout(timeoutId);
+    }
+
+    const hasValidTemp =
+      typeof tempC === 'number' && Number.isFinite(tempC) && tempC >= -20 && tempC <= 65;
+
+    const payload = {
+      locality: place?.name || searchName,
+      label: place
+        ? [place.name, place.admin1].filter(Boolean).join(', ').slice(0, 120)
+        : rawLocality,
+      lat: place ? Number(place.lat.toFixed(4)) : null,
+      lng: place ? Number(place.lng.toFixed(4)) : null,
+      temperature_c: hasValidTemp ? Math.round(tempC * 10) / 10 : null,
+      weather_source: hasValidTemp ? 'open_meteo' : null
+    };
+
+    if (hasValidTemp) {
       pruneCache();
       reverseCache.set(cacheKey, {
         value: payload,

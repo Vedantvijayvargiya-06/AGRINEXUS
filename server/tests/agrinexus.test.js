@@ -1120,6 +1120,37 @@ test('Location reverse geocoding validates coordinates, permits self geolocation
     assert.equal(fbData.label, 'GPS (22.7196, 75.8577)');
     assert.equal(fbData.temperature_c, null);
     assert.equal(fbData.weather_source, null);
+
+    // 5. /api/location/weather validates locality name and fetches live temperature
+    assert.equal((await originalFetch(`${baseUrl}/api/location/weather`)).status, 400);
+    assert.equal((await originalFetch(`${baseUrl}/api/location/weather?locality=a`)).status, 400);
+
+    globalThis.fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input?.url || '';
+      if (url.startsWith('https://geocoding-api.open-meteo.com/v1/search')) {
+        return new Response(
+          JSON.stringify({
+            results: [{ name: 'Indore', admin1: 'Madhya Pradesh', latitude: 22.7196, longitude: 75.8577 }]
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.startsWith('https://api.open-meteo.com/v1/forecast')) {
+        return new Response(
+          JSON.stringify({ current: { temperature_2m: 19.5 } }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return originalFetch(input, init);
+    };
+
+    const wxResp = await originalFetch(`${baseUrl}/api/location/weather?locality=Indore`);
+    assert.equal(wxResp.status, 200);
+    const wxData = await wxResp.json();
+    assert.equal(wxData.locality, 'Indore');
+    assert.equal(wxData.label, 'Indore, Madhya Pradesh');
+    assert.equal(wxData.temperature_c, 19.5);
+    assert.equal(wxData.weather_source, 'open_meteo');
   } finally {
     globalThis.fetch = originalFetch;
     resetLocationCache();
