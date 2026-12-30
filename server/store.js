@@ -1027,6 +1027,85 @@ export function updateMarketPriceAndNotifyFarmers(
   });
 }
 
+export function upsertLiveMarketPrices(entries = []) {
+  const conn = getDb();
+  const nowIso = new Date().toISOString();
+  let syncedCount = 0;
+  let skippedOverrides = 0;
+
+  return runInTransaction(conn, () => {
+    const selectStmt = conn.prepare(
+      'SELECT * FROM market_prices WHERE LOWER(crop) = LOWER(?) AND LOWER(mandi) = LOWER(?)'
+    );
+    const insertStmt = conn.prepare(`
+      INSERT INTO market_prices (
+        crop, mandi, state, distance_km, modal_price_per_kg, min_price_per_kg,
+        max_price_per_kg, trend, price_change_pct, arrivals_tonnes, demand_index,
+        is_manual_override, source_type, fetched_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'agmarknet_live', ?)
+    `);
+    const updateStmt = conn.prepare(`
+      UPDATE market_prices
+      SET state = ?,
+          modal_price_per_kg = ?,
+          min_price_per_kg = ?,
+          max_price_per_kg = ?,
+          trend = ?,
+          price_change_pct = ?,
+          is_manual_override = 0,
+          source_type = 'agmarknet_live',
+          fetched_at = ?
+      WHERE id = ?
+    `);
+
+    for (const entry of entries) {
+      const existing = selectStmt.get(entry.crop, entry.mandi);
+      if (existing && (existing.is_manual_override === 1 || existing.source_type === 'admin_override')) {
+        skippedOverrides += 1;
+        continue;
+      }
+
+      const prevPrice = existing ? Number(existing.modal_price_per_kg) : entry.modal_price_per_kg;
+      const diffPct = existing
+        ? Math.round(((entry.modal_price_per_kg - prevPrice) / Math.max(0.01, prevPrice)) * 1000) / 10
+        : 0;
+      const trend = diffPct > 0.2 ? 'rising' : diffPct < -0.2 ? 'falling' : 'flat';
+      const fetchedAt = entry.fetched_at || nowIso;
+
+      if (existing) {
+        updateStmt.run(
+          entry.state,
+          entry.modal_price_per_kg,
+          entry.min_price_per_kg,
+          entry.max_price_per_kg,
+          trend,
+          diffPct,
+          fetchedAt,
+          existing.id
+        );
+      } else {
+        insertStmt.run(
+          entry.crop,
+          entry.mandi,
+          entry.state,
+          entry.distance_km ?? 0,
+          entry.modal_price_per_kg,
+          entry.min_price_per_kg,
+          entry.max_price_per_kg,
+          trend,
+          diffPct,
+          entry.arrivals_tonnes ?? 0,
+          entry.demand_index || 'Moderate',
+          fetchedAt
+        );
+      }
+      syncedCount += 1;
+    }
+
+    return { synced_count: syncedCount, skipped_overrides: skippedOverrides, fetched_at: nowIso };
+  });
+}
+
 export function insertRecommendationForBatch(batchId, recData) {
   const nowIso = new Date().toISOString();
   getDb()

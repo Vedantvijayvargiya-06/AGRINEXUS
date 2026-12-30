@@ -1193,5 +1193,152 @@ test('Location reverse geocoding validates coordinates, permits self geolocation
   }
 });
 
+test('Live Agmarknet market sync converts ₹/quintal to ₹/kg, preserves FPO overrides, and fails cleanly when unconfigured', async () => {
+  resetRateLimits();
+  const prevKey = process.env.DATA_GOV_API_KEY;
+  const prevDemoOtp = process.env.DEMO_OTP_DISPLAY_ENABLED;
+  delete process.env.DATA_GOV_API_KEY;
+  process.env.DEMO_OTP_DISPLAY_ENABLED = 'true';
+
+  const dbPath = tempDbPath('agrinexus-live-market');
+  const { server, baseUrl } = await startServer(dbPath);
+  const originalFetch = globalThis.fetch;
+
+  try {
+    // Authenticate via farmer demo account
+    const otpReq = await (
+      await originalFetch(`${baseUrl}/api/auth/request-otp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ phone: '9876543210' })
+      })
+    ).json();
+    const farmerAuth = await (
+      await originalFetch(`${baseUrl}/api/auth/login-otp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ phone: '9876543210', otp: otpReq.demo_otp })
+      })
+    ).json();
+    const authHeaders = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${farmerAuth.access_token}`
+    };
+
+    // 1. Unconfigured status and 503 sync response
+    const stOff = await (await originalFetch(`${baseUrl}/api/market/status`, { headers: authHeaders })).json();
+    assert.equal(stOff.live_configured, false);
+    assert.equal(stOff.live_count, 0);
+
+    const syncOff = await originalFetch(`${baseUrl}/api/market/sync-live`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({})
+    });
+    assert.equal(syncOff.status, 503);
+
+    // 2. Apply an FPO override on an existing entry to ensure live sync preserves it
+    const fpoOtp = await (
+      await originalFetch(`${baseUrl}/api/auth/request-otp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ phone: '9876543299' })
+      })
+    ).json();
+    const fpoAuth = await (
+      await originalFetch(`${baseUrl}/api/auth/login-otp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ phone: '9876543299', otp: fpoOtp.demo_otp })
+      })
+    ).json();
+    const pricesBefore = await (
+      await originalFetch(`${baseUrl}/api/market/prices`, { headers: authHeaders })
+    ).json();
+    const kolarTomato = pricesBefore.find((p) => p.crop === 'Tomato' && p.mandi === 'Kolar APMC Mandi');
+    assert.ok(kolarTomato);
+    const ovResp = await originalFetch(`${baseUrl}/api/market/override-price`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${fpoAuth.access_token}`
+      },
+      body: JSON.stringify({ market_price_id: kolarTomato.id, new_modal_price: 55 })
+    });
+    assert.equal(ovResp.status, 200);
+
+    // 3. Enable DATA_GOV_API_KEY and mock api.data.gov.in response
+    process.env.DATA_GOV_API_KEY = 'test-data-gov-key';
+    globalThis.fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input?.url || '';
+      if (url.startsWith('https://api.data.gov.in/resource/')) {
+        return new Response(
+          JSON.stringify({
+            records: [
+              {
+                commodity: 'Tomato',
+                market: 'Kolar APMC Mandi',
+                state: 'Karnataka',
+                min_price: '2000',
+                max_price: '3000',
+                modal_price: '2500',
+                arrival_date: '30/12/2026'
+              },
+              {
+                commodity: 'Onion',
+                market: 'Indore',
+                state: 'Madhya Pradesh',
+                min_price: '1800',
+                max_price: '2600',
+                modal_price: '2200',
+                arrival_date: '30/12/2026'
+              }
+            ]
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return originalFetch(input, init);
+    };
+
+    const syncResp = await originalFetch(`${baseUrl}/api/market/sync-live`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({})
+    });
+    assert.equal(syncResp.status, 200);
+    const syncData = await syncResp.json();
+    assert.equal(syncData.synced_count, 1);
+    assert.equal(syncData.skipped_overrides, 1);
+
+    const pricesAfter = await (
+      await originalFetch(`${baseUrl}/api/market/prices`, { headers: authHeaders })
+    ).json();
+    const indoreOnion = pricesAfter.find((p) => p.crop === 'Onion' && p.mandi === 'Indore APMC Mandi');
+    assert.ok(indoreOnion);
+    assert.equal(indoreOnion.modal_price_per_kg, 22);
+    assert.equal(indoreOnion.min_price_per_kg, 18);
+    assert.equal(indoreOnion.max_price_per_kg, 26);
+    assert.equal(indoreOnion.source_type, 'agmarknet_live');
+
+    const kolarAfter = pricesAfter.find((p) => p.id === kolarTomato.id);
+    assert.equal(kolarAfter.modal_price_per_kg, 55);
+    assert.equal(kolarAfter.source_type, 'admin_override');
+
+    const stOn = await (await originalFetch(`${baseUrl}/api/market/status`, { headers: authHeaders })).json();
+    assert.equal(stOn.live_configured, true);
+    assert.equal(stOn.live_count, 1);
+    assert.equal(stOn.override_count, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (prevKey === undefined) delete process.env.DATA_GOV_API_KEY;
+    else process.env.DATA_GOV_API_KEY = prevKey;
+    if (prevDemoOtp === undefined) delete process.env.DEMO_OTP_DISPLAY_ENABLED;
+    else process.env.DEMO_OTP_DISPLAY_ENABLED = prevDemoOtp;
+    await stopServer(server);
+    cleanupDbFiles(dbPath);
+  }
+});
+
 
 

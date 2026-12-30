@@ -3,6 +3,7 @@ import {
   listMarketPrices,
   getMarketPriceById,
   updateMarketPriceAndNotifyFarmers,
+  upsertLiveMarketPrices,
   listUsers,
   listBatches,
   getCropConstant,
@@ -10,8 +11,12 @@ import {
 } from '../store.js';
 import { DecayEngine } from '../services/decayEngine.js';
 import { DecisionEngine } from '../services/decisionEngine.js';
-import { MarketService } from '../services/marketService.js';
-import { requireAuth, requireRole, HttpError } from '../security.js';
+import {
+  MarketService,
+  getLiveMarketConfig,
+  fetchAgmarknetLivePrices
+} from '../services/marketService.js';
+import { requireAuth, requireRole, checkRateLimit, HttpError } from '../security.js';
 
 const router = Router();
 
@@ -38,6 +43,85 @@ router.get('/prices', requireAuth, (req, res) => {
       fetched_at: new Date(p.fetched_at).toISOString()
     }))
   );
+});
+
+router.get('/status', requireAuth, (req, res) => {
+  const { configured } = getLiveMarketConfig();
+  const prices = listMarketPrices();
+  let liveCount = 0;
+  let overrideCount = 0;
+  let demoCount = 0;
+  let lastLiveSync = null;
+
+  for (const p of prices) {
+    if (p.source_type === 'agmarknet_live') {
+      liveCount += 1;
+      const iso = new Date(p.fetched_at).toISOString();
+      if (!lastLiveSync || iso > lastLiveSync) lastLiveSync = iso;
+    } else if (p.source_type === 'admin_override' || p.is_manual_override) {
+      overrideCount += 1;
+    } else {
+      demoCount += 1;
+    }
+  }
+
+  res.json({
+    live_configured: configured,
+    provider: 'Agmarknet (data.gov.in)',
+    live_count: liveCount,
+    override_count: overrideCount,
+    demo_count: demoCount,
+    last_live_sync: lastLiveSync
+  });
+});
+
+router.post('/sync-live', requireAuth, async (req, res, next) => {
+  try {
+    const userId = req.user?.id || req.ip || 'unknown';
+    checkRateLimit(`market_sync:${userId}`, 6, 60);
+
+    const { configured } = getLiveMarketConfig();
+    if (!configured) {
+      throw new HttpError(
+        503,
+        'Live Agmarknet API key (DATA_GOV_API_KEY) is not configured on this server. Add DATA_GOV_API_KEY on Render to enable live mandi sync.'
+      );
+    }
+
+    const crop = typeof req.body?.crop === 'string' ? req.body.crop.trim().slice(0, 60) : '';
+    const state = typeof req.body?.state === 'string' ? req.body.state.trim().slice(0, 60) : '';
+    const limit = Number(req.body?.limit) || 50;
+
+    let liveEntries;
+    try {
+      liveEntries = await fetchAgmarknetLivePrices({ crop, state, limit });
+    } catch (err) {
+      throw new HttpError(err.status || 502, err.message || 'Failed to sync live mandi prices.');
+    }
+
+    if (liveEntries.length === 0) {
+      return res.json({
+        synced_count: 0,
+        skipped_overrides: 0,
+        source: 'agmarknet_live',
+        fetched_at: new Date().toISOString(),
+        message: 'Agmarknet returned no matching records for the requested filter.'
+      });
+    }
+
+    const result = upsertLiveMarketPrices(liveEntries);
+    return res.json({
+      ...result,
+      source: 'agmarknet_live',
+      message: `Synced ${result.synced_count} live Agmarknet mandi price(s)${
+        result.skipped_overrides > 0
+          ? ` (${result.skipped_overrides} FPO Override(s) preserved)`
+          : ''
+      }.`
+    });
+  } catch (err) {
+    next(err);
+  }
 });
 
 router.post('/override-price', requireRole('admin', 'fpo_admin'), (req, res, next) => {

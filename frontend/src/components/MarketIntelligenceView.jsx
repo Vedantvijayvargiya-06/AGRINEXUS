@@ -43,6 +43,21 @@ export default function MarketIntelligenceView() {
   const [overrideMsg, setOverrideMsg] = useState('');
   const [overrideError, setOverrideError] = useState('');
   const [submittingOverride, setSubmittingOverride] = useState(false);
+  const [marketStatus, setMarketStatus] = useState(null);
+  const [syncingLive, setSyncingLive] = useState(false);
+  const [syncBanner, setSyncBanner] = useState(null); // { type: 'success' | 'info' | 'error', text: string }
+
+  const loadMarketStatus = async () => {
+    try {
+      const res = await apiFetch('/api/market/status');
+      if (res.ok) {
+        const statusData = await res.json();
+        setMarketStatus(statusData);
+      }
+    } catch {
+      // Non-blocking status check
+    }
+  };
 
   const loadPrices = async () => {
     setLoading(true);
@@ -62,8 +77,42 @@ export default function MarketIntelligenceView() {
     }
   };
 
+  const handleSyncLive = async () => {
+    if (syncingLive) return;
+    setSyncingLive(true);
+    setSyncBanner(null);
+    try {
+      const res = await apiFetch('/api/market/sync-live', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({})
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setSyncBanner({
+          type: res.status === 503 ? 'info' : 'error',
+          text: data.detail || `Live sync unavailable (${res.status}).`
+        });
+        return;
+      }
+      setSyncBanner({
+        type: 'success',
+        text: data.message || `Synced ${data.synced_count || 0} live mandi prices.`
+      });
+      await Promise.all([loadPrices(), loadMarketStatus()]);
+    } catch (err) {
+      setSyncBanner({
+        type: 'error',
+        text: err.message || 'Unable to reach live mandi sync service.'
+      });
+    } finally {
+      setSyncingLive(false);
+    }
+  };
+
   useEffect(() => {
     loadPrices();
+    loadMarketStatus();
   }, []);
 
   const handleOverrideSubmit = async (e) => {
@@ -158,6 +207,13 @@ export default function MarketIntelligenceView() {
   };
 
   const renderSourceBadge = (p) => {
+    if (p.source_type === 'agmarknet_live') {
+      return (
+        <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-emerald-100 text-emerald-800">
+          Live Agmarknet
+        </span>
+      );
+    }
     const isOverride = p.source_type === 'admin_override' || p.is_manual_override;
     return (
       <span
@@ -209,7 +265,20 @@ export default function MarketIntelligenceView() {
             </select>
             <button
               type="button"
-              onClick={loadPrices}
+              onClick={handleSyncLive}
+              disabled={syncingLive}
+              className="px-3 py-2 sm:py-1.5 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 rounded-xl text-white text-xs font-bold inline-flex items-center space-x-1.5 shrink-0 transition-colors"
+              title="Sync Live Prices from Agmarknet (data.gov.in)"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${syncingLive ? 'animate-spin' : ''}`} />
+              <span>{syncingLive ? 'Syncing...' : 'Sync Live'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                loadPrices();
+                loadMarketStatus();
+              }}
               className="p-2 bg-white/10 hover:bg-white/20 rounded-xl text-white transition-colors shrink-0"
               title="Refresh Feeds"
               aria-label="Refresh Feeds"
@@ -218,7 +287,57 @@ export default function MarketIntelligenceView() {
             </button>
           </div>
         </div>
+
+        {marketStatus && (
+          <div className="mt-3 pt-3 border-t border-white/10 flex flex-wrap items-center gap-2 text-[11px] text-slate-200">
+            <span className="font-semibold">
+              Source: {marketStatus.provider}
+            </span>
+            <span className="px-2 py-0.5 rounded bg-white/10 text-emerald-300 font-bold">
+              Live: {marketStatus.live_count}
+            </span>
+            <span className="px-2 py-0.5 rounded bg-white/10 text-amber-300 font-bold">
+              FPO Override: {marketStatus.override_count}
+            </span>
+            <span className="px-2 py-0.5 rounded bg-white/10 text-slate-300 font-semibold">
+              Demo Feed: {marketStatus.demo_count}
+            </span>
+            {marketStatus.last_live_sync && (
+              <span className="text-slate-300">
+                Last sync: {new Date(marketStatus.last_live_sync).toLocaleString()}
+              </span>
+            )}
+          </div>
+        )}
       </div>
+
+      {syncBanner && (
+        <div
+          className={`p-3.5 rounded-2xl border flex items-start justify-between gap-3 text-xs ${
+            syncBanner.type === 'success'
+              ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+              : syncBanner.type === 'info'
+              ? 'bg-amber-50 border-amber-200 text-amber-900'
+              : 'bg-red-50 border-red-200 text-red-900'
+          }`}
+        >
+          <div className="flex items-start space-x-2">
+            {syncBanner.type === 'success' ? (
+              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+            ) : (
+              <AlertCircle className={`w-4 h-4 shrink-0 mt-0.5 ${syncBanner.type === 'info' ? 'text-amber-600' : 'text-red-600'}`} />
+            )}
+            <span className="font-semibold">{syncBanner.text}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setSyncBanner(null)}
+            className="text-[11px] font-bold underline shrink-0"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {loadError && (
         <div className="p-4 bg-red-50 border border-red-200 text-red-900 rounded-2xl flex items-center justify-between gap-3 text-xs">
