@@ -37,6 +37,7 @@ export default function AddBatchModal({ isOpen, onClose, onBatchAdded }) {
   const [isLocating, setIsLocating] = useState(false);
   const [locationNote, setLocationNote] = useState('');
   const [locationNoteType, setLocationNoteType] = useState('info');
+  const [liveTempNote, setLiveTempNote] = useState('');
   const autoLocatedRef = useRef(false);
 
   const handleDetectLocation = async ({ silent = false } = {}) => {
@@ -59,11 +60,25 @@ export default function AddBatchModal({ isOpen, onClose, onBatchAdded }) {
       const detected = await fetchCurrentLocation({ lang });
       setLocality(detected.locality);
       setLocation(detected.location);
+      const hasLiveTemp =
+        typeof detected.temperature_c === 'number' && Number.isFinite(detected.temperature_c);
+      if (hasLiveTemp) {
+        const roundedTemp = Math.round(detected.temperature_c * 10) / 10;
+        const clampedForSlider = Math.min(48, Math.max(5, roundedTemp));
+        setAmbientTemp(clampedForSlider);
+        setLiveTempNote(
+          lang === 'hi'
+            ? `${detected.locality} का लाइव तापमान: ${clampedForSlider}°C`
+            : `Live weather (${detected.locality}): ${clampedForSlider}°C`
+        );
+      } else {
+        setLiveTempNote('');
+      }
       setLocationNoteType('success');
       setLocationNote(
         lang === 'hi'
-          ? `लोकेशन मिली: ${detected.label}`
-          : `Detected: ${detected.label}`
+          ? `लोकेशन मिली: ${detected.label}${hasLiveTemp ? ` • ${Math.round(detected.temperature_c * 10) / 10}°C` : ''}`
+          : `Detected: ${detected.label}${hasLiveTemp ? ` • ${Math.round(detected.temperature_c * 10) / 10}°C` : ''}`
       );
     } catch (err) {
       setLocationNoteType('error');
@@ -257,7 +272,9 @@ export default function AddBatchModal({ isOpen, onClose, onBatchAdded }) {
                   key={c.id}
                   onClick={() => {
                     setCrop(c.id);
-                    setAmbientTemp(c.defaultTemp);
+                    if (!liveTempNote) {
+                      setAmbientTemp(c.defaultTemp);
+                    }
                   }}
                   className={`p-2 sm:p-2.5 rounded-xl border text-left flex items-center space-x-2 transition-all min-w-0 ${
                     crop === c.id
@@ -323,15 +340,22 @@ export default function AddBatchModal({ isOpen, onClose, onBatchAdded }) {
             </div>
             <input
               type="range"
-              min="10"
-              max="42"
+              min="5"
+              max="48"
+              step="0.5"
               value={ambientTemp}
               onChange={(e) => {
                 setAmbientTemp(parseFloat(e.target.value));
+                if (liveTempNote) setLiveTempNote('');
                 setErrorMsg('');
               }}
               className="w-full accent-emerald-600 cursor-pointer"
             />
+            {liveTempNote && (
+              <p className="text-[10px] font-semibold text-emerald-700 mt-1">
+                {liveTempNote} (auto-filled — adjust slider if stored cooler)
+              </p>
+            )}
             <p className="text-[10px] text-slate-500 mt-1">
               Decay doubles every 10°C above 20°C heuristic (Q10 rule).
             </p>

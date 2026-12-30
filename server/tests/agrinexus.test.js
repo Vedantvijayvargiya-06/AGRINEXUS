@@ -1064,7 +1064,7 @@ test('Location reverse geocoding validates coordinates, permits self geolocation
     assert.equal((await originalFetch(`${baseUrl}/api/location/reverse?lat=999&lng=78`)).status, 400);
     assert.equal((await originalFetch(`${baseUrl}/api/location/reverse?lat=13&lng=abc`)).status, 400);
 
-    // 3. Formats mocked Nominatim response cleanly
+    // 3. Formats mocked Nominatim + Open-Meteo responses cleanly
     globalThis.fetch = async (input, init) => {
       const url = typeof input === 'string' ? input : input?.url || '';
       if (url.startsWith('https://nominatim.openstreetmap.org/reverse')) {
@@ -1079,6 +1079,14 @@ test('Location reverse geocoding validates coordinates, permits self geolocation
           { status: 200, headers: { 'Content-Type': 'application/json' } }
         );
       }
+      if (url.startsWith('https://api.open-meteo.com/v1/forecast')) {
+        return new Response(
+          JSON.stringify({
+            current: { temperature_2m: 26.4 }
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
       return originalFetch(input, init);
     };
 
@@ -1089,11 +1097,16 @@ test('Location reverse geocoding validates coordinates, permits self geolocation
     assert.equal(okData.label, 'Malur, Kolar, Karnataka');
     assert.equal(okData.location, 'Malur, Kolar Farm Gate');
     assert.equal(okData.source, 'nominatim');
+    assert.equal(okData.temperature_c, 26.4);
+    assert.equal(okData.weather_source, 'open_meteo');
 
-    // 4. Falls back honestly to GPS coordinates when upstream fails (different rounded coords to bypass cache)
+    // 4. Falls back honestly to GPS coordinates and null temperature when upstreams fail
     globalThis.fetch = async (input, init) => {
       const url = typeof input === 'string' ? input : input?.url || '';
-      if (url.startsWith('https://nominatim.openstreetmap.org/reverse')) {
+      if (
+        url.startsWith('https://nominatim.openstreetmap.org/reverse') ||
+        url.startsWith('https://api.open-meteo.com/v1/forecast')
+      ) {
         throw new Error('Upstream offline');
       }
       return originalFetch(input, init);
@@ -1105,6 +1118,8 @@ test('Location reverse geocoding validates coordinates, permits self geolocation
     assert.equal(fbData.source, 'coordinates_fallback');
     assert.equal(fbData.locality, '22.7196, 75.8577');
     assert.equal(fbData.label, 'GPS (22.7196, 75.8577)');
+    assert.equal(fbData.temperature_c, null);
+    assert.equal(fbData.weather_source, null);
   } finally {
     globalThis.fetch = originalFetch;
     resetLocationCache();

@@ -158,7 +158,7 @@ AGRINEXUS/
 │   │   ├── batches.js             # Farmer batch CRUD, digital twin snapshot, outcome recording
 │   │   ├── clusters.js            # Freight cluster listing, candidate optimization, confirmation
 │   │   ├── decisions.js           # Batch decision breakdown & live What-If simulation
-│   │   ├── location.js            # Reverse geocoding proxy (Nominatim) with coordinate fallback
+│   │   ├── location.js            # Reverse geocoding (Nominatim) + live temperature (Open-Meteo) proxy
 │   │   ├── market.js              # Mandi feed retrieval & FPO/Admin price override + recalculation
 │   │   ├── notifications.js       # User notifications & read state updates
 │   │   └── reports.js             # FPO summary metrics & CSV report export

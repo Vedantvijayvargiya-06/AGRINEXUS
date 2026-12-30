@@ -6,6 +6,7 @@ const router = Router();
 const CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes
 const MAX_CACHE_ENTRIES = 500;
 const NOMINATIM_REVERSE_URL = 'https://nominatim.openstreetmap.org/reverse';
+const OPEN_METEO_URL = 'https://api.open-meteo.com/v1/forecast';
 const reverseCache = new Map();
 
 function pruneCache() {
@@ -22,7 +23,7 @@ function pruneCache() {
   }
 }
 
-export function formatReverseGeocodeResult(data, lat, lng) {
+export function formatReverseGeocodeResult(data, lat, lng, temperatureC = null) {
   const addr = data && typeof data.address === 'object' ? data.address : {};
   const primaryArea = String(
     addr.village ||
@@ -55,6 +56,12 @@ export function formatReverseGeocodeResult(data, lat, lng) {
     ? `${parts.slice(0, 2).join(', ')} Farm Gate`.slice(0, 160)
     : `GPS (${latFixed}, ${lngFixed})`;
 
+  const hasValidTemp =
+    typeof temperatureC === 'number' &&
+    Number.isFinite(temperatureC) &&
+    temperatureC >= -20 &&
+    temperatureC <= 65;
+
   return {
     locality,
     district: district.slice(0, 100),
@@ -63,8 +70,50 @@ export function formatReverseGeocodeResult(data, lat, lng) {
     location,
     lat: Number(latFixed),
     lng: Number(lngFixed),
-    source: parts.length > 0 ? 'nominatim' : 'coordinates_fallback'
+    source: parts.length > 0 ? 'nominatim' : 'coordinates_fallback',
+    temperature_c: hasValidTemp ? Math.round(temperatureC * 10) / 10 : null,
+    weather_source: hasValidTemp ? 'open_meteo' : null
   };
+}
+
+async function fetchNominatim(lat, lng, signal) {
+  const url = new URL(NOMINATIM_REVERSE_URL);
+  url.searchParams.set('format', 'jsonv2');
+  url.searchParams.set('lat', String(lat));
+  url.searchParams.set('lon', String(lng));
+  url.searchParams.set('zoom', '14');
+  url.searchParams.set('accept-language', 'en');
+
+  const upstream = await fetch(url.toString(), {
+    signal,
+    headers: {
+      Accept: 'application/json',
+      'User-Agent': 'AgriNexus-PostHarvest-Platform/1.0'
+    }
+  });
+  if (!upstream.ok) return null;
+  const data = await upstream.json().catch(() => null);
+  return data && typeof data === 'object' ? data : null;
+}
+
+async function fetchOpenMeteoTemperature(lat, lng, signal) {
+  const url = new URL(OPEN_METEO_URL);
+  url.searchParams.set('latitude', String(lat));
+  url.searchParams.set('longitude', String(lng));
+  url.searchParams.set('current', 'temperature_2m');
+
+  const upstream = await fetch(url.toString(), {
+    signal,
+    headers: { Accept: 'application/json' }
+  });
+  if (!upstream.ok) return null;
+  const data = await upstream.json().catch(() => null);
+  const rawTemp = data?.current?.temperature_2m;
+  const parsed = Number(rawTemp);
+  if (rawTemp === null || rawTemp === undefined || !Number.isFinite(parsed)) {
+    return null;
+  }
+  return parsed;
 }
 
 export function resetLocationCache() {
@@ -102,42 +151,24 @@ router.get('/reverse', async (req, res, next) => {
       return res.json(cached.value);
     }
 
-    let payload = null;
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 6000);
+    let geoData = null;
+    let tempC = null;
+
     try {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 6000);
-      try {
-        const url = new URL(NOMINATIM_REVERSE_URL);
-        url.searchParams.set('format', 'jsonv2');
-        url.searchParams.set('lat', String(lat));
-        url.searchParams.set('lon', String(lng));
-        url.searchParams.set('zoom', '14');
-        url.searchParams.set('accept-language', 'en');
-
-        const upstream = await fetch(url.toString(), {
-          signal: controller.signal,
-          headers: {
-            Accept: 'application/json',
-            'User-Agent': 'AgriNexus-PostHarvest-Platform/1.0'
-          }
-        });
-
-        if (upstream.ok) {
-          const data = await upstream.json().catch(() => null);
-          if (data && typeof data === 'object') {
-            payload = formatReverseGeocodeResult(data, lat, lng);
-          }
-        }
-      } finally {
-        clearTimeout(timeoutId);
-      }
-    } catch {
-      // Upstream timeout/network error falls through to honest coordinates fallback
+      const [geoResult, tempResult] = await Promise.allSettled([
+        fetchNominatim(lat, lng, controller.signal),
+        fetchOpenMeteoTemperature(lat, lng, controller.signal)
+      ]);
+      if (geoResult.status === 'fulfilled') geoData = geoResult.value;
+      if (tempResult.status === 'fulfilled') tempC = tempResult.value;
+    } finally {
+      clearTimeout(timeoutId);
     }
 
-    if (!payload) {
-      payload = formatReverseGeocodeResult(null, lat, lng);
-    } else {
+    const payload = formatReverseGeocodeResult(geoData, lat, lng, tempC);
+    if (payload.source === 'nominatim' || payload.weather_source === 'open_meteo') {
       pruneCache();
       reverseCache.set(cacheKey, {
         value: payload,

@@ -66,7 +66,12 @@ export async function fetchCurrentLocation({ lang = 'en', timeoutMs = 10000 } = 
           state: data.state || '',
           lat: data.lat ?? Number(latFixed),
           lng: data.lng ?? Number(lngFixed),
-          source: data.source || 'nominatim'
+          source: data.source || 'nominatim',
+          temperature_c:
+            typeof data.temperature_c === 'number' && Number.isFinite(data.temperature_c)
+              ? data.temperature_c
+              : null,
+          weather_source: data.weather_source || null
         };
       }
     }
@@ -82,6 +87,8 @@ export async function fetchCurrentLocation({ lang = 'en', timeoutMs = 10000 } = 
     state: '',
     lat: Number(latFixed),
     lng: Number(lngFixed),
-    source: 'coordinates_fallback'
+    source: 'coordinates_fallback',
+    temperature_c: null,
+    weather_source: null
   };
 }
