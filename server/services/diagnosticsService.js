@@ -86,6 +86,9 @@ export function getIntegrationReadiness() {
   const hasGemini = Boolean((process.env.GEMINI_API_KEY || '').trim());
   const hasDataGov = Boolean((process.env.DATA_GOV_API_KEY || '').trim());
   const hasSms = Boolean((process.env.SMS_PROVIDER_API_KEY || '').trim());
+  const hasGoogleOAuth = Boolean(
+    (process.env.GOOGLE_CLIENT_ID || '').trim() && (process.env.GOOGLE_CLIENT_SECRET || '').trim()
+  );
 
   return [
     {
@@ -101,6 +104,15 @@ export function getIntegrationReadiness() {
       status: 'operational',
       configured: true,
       detail: 'Built-in bilingual (EN/HI) deterministic context engine active'
+    },
+    {
+      id: 'google_oauth',
+      name: 'Google OAuth 2.0 Sign-In',
+      status: hasGoogleOAuth ? 'configured' : 'not_configured',
+      configured: hasGoogleOAuth,
+      detail: hasGoogleOAuth
+        ? 'Google OAuth client credentials configured on server'
+        : 'Not configured — set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET'
     },
     {
       id: 'market_feed',

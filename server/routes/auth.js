@@ -30,6 +30,25 @@ import {
   requireAuth,
   requireRole
 } from '../security.js';
+import {
+  GOOGLE_CALLBACK_PATH,
+  GOOGLE_TOKEN_URL,
+  GOOGLE_USERINFO_URL,
+  OAUTH_STATE_COOKIE_NAME,
+  OAUTH_SESSION_TICKET_COOKIE_NAME,
+  getGoogleOAuthConfig,
+  getGoogleRedirectUri,
+  isAllowedRequestOrigin,
+  parseCookieHeader,
+  shouldUseSecureCookie,
+  createOAuthState,
+  consumeOAuthState,
+  createSessionTicket,
+  consumeSessionTicket,
+  verifyGoogleIdTokenClaims,
+  buildGoogleAuthorizeUrl,
+  renderOAuthCallbackHtml
+} from '../services/googleOAuth.js';
 
 const router = Router();
 
@@ -528,6 +547,263 @@ router.get('/users', requireRole('admin', 'fpo_admin'), (req, res) => {
   );
 });
 
+router.get('/google/status', (req, res) => {
+  const { configured } = getGoogleOAuthConfig();
+  res.json({ configured });
+});
+
+router.get('/google/url', (req, res, next) => {
+  try {
+    const clientIp = req.ip || 'unknown';
+    checkRateLimit(`google_oauth_url:${clientIp}`, RATE_LIMIT_AUTH_PER_MINUTE, 60);
+
+    const { clientId, configured } = getGoogleOAuthConfig();
+    if (!configured) {
+      throw new HttpError(
+        503,
+        'Google Sign-In is not configured on this server yet. Set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET.'
+      );
+    }
+
+    const { state, nonce, codeChallenge } = createOAuthState();
+    const secureCookie = shouldUseSecureCookie(req);
+    res.cookie(OAUTH_STATE_COOKIE_NAME, nonce, {
+      httpOnly: true,
+      secure: secureCookie,
+      sameSite: secureCookie ? 'none' : 'lax',
+      path: GOOGLE_CALLBACK_PATH,
+      maxAge: 10 * 60 * 1000
+    });
+
+    const url = buildGoogleAuthorizeUrl({ clientId, state, codeChallenge });
+    return res.json({ url });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.get(['/google/callback', '/google/callback/'], async (req, res) => {
+  const secureCookie = shouldUseSecureCookie(req);
+  const stateCookieOptions = {
+    httpOnly: true,
+    secure: secureCookie,
+    sameSite: secureCookie ? 'none' : 'lax',
+    path: GOOGLE_CALLBACK_PATH
+  };
+
+  res.clearCookie(OAUTH_STATE_COOKIE_NAME, stateCookieOptions);
+
+  const oauthError = typeof req.query?.error === 'string' ? req.query.error : '';
+  const code = typeof req.query?.code === 'string' ? req.query.code : '';
+  const state = typeof req.query?.state === 'string' ? req.query.state : '';
+  const cookies = parseCookieHeader(req.headers.cookie);
+  const stateNonce = cookies[OAUTH_STATE_COOKIE_NAME];
+
+  if (oauthError) {
+    return res
+      .status(400)
+      .type('html')
+      .send(renderOAuthCallbackHtml(false, 'Google sign-in was cancelled or denied.'));
+  }
+
+  if (!code || !state || !stateNonce) {
+    return res
+      .status(400)
+      .type('html')
+      .send(renderOAuthCallbackHtml(false, 'Invalid or missing OAuth state cookie. Please try again.'));
+  }
+
+  const stateEntry = consumeOAuthState(state, stateNonce);
+  if (!stateEntry) {
+    return res
+      .status(400)
+      .type('html')
+      .send(renderOAuthCallbackHtml(false, 'OAuth session expired or failed CSRF check. Please retry.'));
+  }
+
+  const { clientId, clientSecret, configured } = getGoogleOAuthConfig();
+  if (!configured) {
+    return res
+      .status(500)
+      .type('html')
+      .send(renderOAuthCallbackHtml(false, 'Google Sign-In is not configured on this server.'));
+  }
+
+  try {
+    const tokenResp = await fetch(GOOGLE_TOKEN_URL, {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/x-www-form-urlencoded'
+      },
+      body: new URLSearchParams({
+        grant_type: 'authorization_code',
+        client_id: clientId,
+        client_secret: clientSecret,
+        code,
+        code_verifier: stateEntry.codeVerifier,
+        redirect_uri: getGoogleRedirectUri()
+      })
+    });
+
+    const tokenData = await tokenResp.json().catch(() => ({}));
+    if (!tokenResp.ok || !tokenData.access_token) {
+      return res
+        .status(400)
+        .type('html')
+        .send(renderOAuthCallbackHtml(false, 'Failed to exchange Google authorization code.'));
+    }
+
+    const idClaims = tokenData.id_token
+      ? verifyGoogleIdTokenClaims(tokenData.id_token, clientId)
+      : null;
+    if (tokenData.id_token && !idClaims) {
+      return res
+        .status(400)
+        .type('html')
+        .send(renderOAuthCallbackHtml(false, 'Google ID token verification failed.'));
+    }
+
+    const profileResp = await fetch(GOOGLE_USERINFO_URL, {
+      headers: {
+        Authorization: `Bearer ${tokenData.access_token}`,
+        Accept: 'application/json'
+      }
+    });
+    const profile = await profileResp.json().catch(() => ({}));
+    if (!profileResp.ok || !profile.email) {
+      return res
+        .status(400)
+        .type('html')
+        .send(renderOAuthCallbackHtml(false, 'Could not fetch verified Google profile.'));
+    }
+
+    if (idClaims?.sub && profile.sub && idClaims.sub !== profile.sub) {
+      return res
+        .status(400)
+        .type('html')
+        .send(renderOAuthCallbackHtml(false, 'Google identity mismatch.'));
+    }
+
+    const emailVerified = profile.email_verified === true || idClaims?.email_verified === true;
+    if (!emailVerified) {
+      return res
+        .status(400)
+        .type('html')
+        .send(renderOAuthCallbackHtml(false, 'Please use a verified Google email address.'));
+    }
+
+    const cleanEmail = normalizeEmail(profile.email);
+    const displayName = String(profile.name || cleanEmail.split('@')[0] || 'AgriNexus Farmer')
+      .trim()
+      .slice(0, 120);
+
+    let user = getUserByEmail(cleanEmail);
+    if (!user) {
+      user = createUser({
+        name: displayName.length >= 2 ? displayName : 'AgriNexus Farmer',
+        phone: null,
+        email: cleanEmail,
+        password_hash: null,
+        role: 'farmer',
+        fpo_id: 'FPO-KOLAR-01',
+        locality: 'Kolar, Karnataka',
+        language_preference: 'en',
+        is_approved: true
+      });
+    } else {
+      if (!user.is_approved) {
+        return res
+          .status(403)
+          .type('html')
+          .send(renderOAuthCallbackHtml(false, 'Account is pending administrator approval.'));
+      }
+      const now = new Date();
+      if (user.locked_until && user.locked_until > now) {
+        const remainingMins = Math.max(1, Math.floor((user.locked_until - now) / 60000));
+        return res
+          .status(403)
+          .type('html')
+          .send(
+            renderOAuthCallbackHtml(
+              false,
+              `Account locked due to failed attempts. Try again in ${remainingMins} minutes.`
+            )
+          );
+      }
+      updateUserAuthState(user.id, 0, null);
+    }
+
+    const ticketId = createSessionTicket(user.id);
+    res.cookie(OAUTH_SESSION_TICKET_COOKIE_NAME, ticketId, {
+      httpOnly: true,
+      secure: secureCookie,
+      sameSite: secureCookie ? 'none' : 'lax',
+      path: '/api/auth/google',
+      maxAge: 2 * 60 * 1000
+    });
+
+    return res.status(200).type('html').send(renderOAuthCallbackHtml(true));
+  } catch (err) {
+    console.error('[AgriNexus Google OAuth Callback Error]', err?.message || err);
+    // Avoid 502/503/504 in callback responses
+    return res
+      .status(500)
+      .type('html')
+      .send(renderOAuthCallbackHtml(false, 'Google sign-in failed. Please try again.'));
+  }
+});
+
+router.post('/google/session', (req, res, next) => {
+  try {
+    if (!isAllowedRequestOrigin(req.headers.origin)) {
+      throw new HttpError(403, 'Forbidden request origin.');
+    }
+
+    const secureCookie = shouldUseSecureCookie(req);
+    const cookies = parseCookieHeader(req.headers.cookie);
+    const ticketId = cookies[OAUTH_SESSION_TICKET_COOKIE_NAME];
+
+    res.clearCookie(OAUTH_SESSION_TICKET_COOKIE_NAME, {
+      httpOnly: true,
+      secure: secureCookie,
+      sameSite: secureCookie ? 'none' : 'lax',
+      path: '/api/auth/google'
+    });
+
+    const userId = consumeSessionTicket(ticketId);
+    if (!userId) {
+      throw new HttpError(401, 'No pending Google sign-in session found.');
+    }
+
+    const user = getUserById(userId);
+    if (!user) {
+      throw new HttpError(401, 'User account not found.');
+    }
+    if (!user.is_approved) {
+      throw new HttpError(403, 'Account is pending administrator approval.');
+    }
+
+    const now = new Date();
+    if (user.locked_until && user.locked_until > now) {
+      const remainingMins = Math.max(1, Math.floor((user.locked_until - now) / 60000));
+      throw new HttpError(
+        403,
+        `Account locked due to failed attempts. Try again in ${remainingMins} minutes.`
+      );
+    }
+
+    const accessToken = createAccessToken(user.id, user.role);
+    return res.json({
+      access_token: accessToken,
+      token_type: 'bearer',
+      user: formatUser(user)
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
 router.get('/me', requireAuth, (req, res) => {
   const u = req.currentUser;
   res.json({
@@ -537,3 +813,4 @@ router.get('/me', requireAuth, (req, res) => {
 });
 
 export default router;
+

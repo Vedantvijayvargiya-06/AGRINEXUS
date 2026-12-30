@@ -77,10 +77,18 @@ async function runE2ETests() {
       'Found legacy hackathon text'
     );
     check(
-      '4. Auth screen has Sign In and Sign Up tabs without unauthenticated admin demo button',
-      loginBody.includes('Sign In') && loginBody.includes('Sign Up') && !loginBody.includes('Quick Demo Switch'),
+      '4. Auth screen has Sign In, Sign Up, and Continue with Google without unauthenticated admin demo button',
+      loginBody.includes('Sign In') &&
+        loginBody.includes('Sign Up') &&
+        loginBody.includes('Continue with Google') &&
+        !loginBody.includes('Quick Demo Switch'),
       'Unexpected auth controls'
     );
+
+    // Click Continue with Google when unconfigured -> verify clean inline message (no crash)
+    await page.getByRole('button', { name: 'Continue with Google' }).click();
+    await page.waitForSelector('text=Google Sign-In is not configured', { timeout: 10000 });
+    check('4b. Clicking Continue with Google without OAuth secrets shows clean inline error', true);
 
     // Register a unique farmer via public Sign Up tab
     const uniqueSuffix = Date.now().toString().slice(-6);

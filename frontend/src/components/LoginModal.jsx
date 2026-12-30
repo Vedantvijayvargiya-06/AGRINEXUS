@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { useAuth } from '../context/AuthContext';
 import { useLanguage } from '../context/LanguageContext';
 import { X, Smartphone, KeyRound, Lock, AlertCircle, CheckCircle2, ArrowRight, ShieldCheck, RefreshCw, Eye, EyeOff } from 'lucide-react';
+import GoogleSignInButton from './GoogleSignInButton';
 
 export default function LoginModal({ isOpen, onClose }) {
   const { loginWithPassword, requestOtp, loginWithOtp, error, clearError } = useAuth();
@@ -240,6 +241,28 @@ export default function LoginModal({ isOpen, onClose }) {
               <span>Sign In with Password</span>
               <ArrowRight className="w-3.5 h-3.5" />
             </button>
+
+            <div className="relative flex items-center py-0.5">
+              <div className="flex-grow border-t border-slate-200" />
+              <span className="shrink-0 mx-2.5 text-[10px] font-semibold uppercase tracking-wide text-slate-400">
+                or
+              </span>
+              <div className="flex-grow border-t border-slate-200" />
+            </div>
+
+            <GoogleSignInButton
+              label="Continue with Google"
+              disabled={loading}
+              onSuccess={() => {
+                setLocalError('');
+                setStatusMsg('Login successful! Redirecting...');
+                setTimeout(() => handleClose(), 600);
+              }}
+              onError={(msg) => {
+                setStatusMsg('');
+                setLocalError(msg);
+              }}
+            />
           </form>
         )}
 

@@ -150,6 +150,42 @@ export function AuthProvider({ children }) {
     return data;
   };
 
+  const getGoogleAuthStatus = async () => {
+    const res = await apiFetch('/api/auth/google/status');
+    if (!res.ok) return { configured: false };
+    return res.json().catch(() => ({ configured: false }));
+  };
+
+  const requestGoogleAuthUrl = async () => {
+    setError('');
+    const res = await apiFetch('/api/auth/google/url', {
+      credentials: 'include'
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.url) {
+      throw new Error(data.detail || 'Google Sign-In is not available right now.');
+    }
+    return data.url;
+  };
+
+  const completeGoogleSession = async ({ silent = false } = {}) => {
+    const res = await apiFetch('/api/auth/google/session', {
+      method: 'POST',
+      credentials: 'include'
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      if (silent && res.status === 401) {
+        return null;
+      }
+      throw new Error(data.detail || 'Failed to complete Google sign-in.');
+    }
+    if (data.access_token && data.user) {
+      establishSession(data.access_token, data.user);
+    }
+    return data;
+  };
+
   const logout = () => {
     clearAuthToken();
     setToken('');
@@ -168,6 +204,9 @@ export function AuthProvider({ children }) {
         claimAdminSetup,
         requestOtp,
         loginWithOtp,
+        getGoogleAuthStatus,
+        requestGoogleAuthUrl,
+        completeGoogleSession,
         logout,
         isLoginModalOpen,
         setIsLoginModalOpen,

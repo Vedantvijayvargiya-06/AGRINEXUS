@@ -20,6 +20,7 @@ import {
   MapPin,
   Settings
 } from 'lucide-react';
+import GoogleSignInButton from './GoogleSignInButton';
 
 export default function LoginPage() {
   const {
@@ -412,6 +413,27 @@ export default function LoginPage() {
                     </>
                   )}
                 </button>
+
+                <div className="relative flex items-center py-1">
+                  <div className="flex-grow border-t border-slate-200" />
+                  <span className="shrink-0 mx-3 text-[11px] font-semibold uppercase tracking-wide text-slate-400">
+                    or
+                  </span>
+                  <div className="flex-grow border-t border-slate-200" />
+                </div>
+
+                <GoogleSignInButton
+                  label="Continue with Google"
+                  disabled={loading}
+                  onSuccess={() => {
+                    setErrorMessage('');
+                    setSuccessMessage('Google sign-in successful! Loading AgriNexus workspace...');
+                  }}
+                  onError={(msg) => {
+                    setSuccessMessage('');
+                    setErrorMessage(msg);
+                  }}
+                />
               </form>
             )}
 
@@ -658,6 +680,27 @@ export default function LoginPage() {
                     </>
                   )}
                 </button>
+
+                <div className="relative flex items-center py-1">
+                  <div className="flex-grow border-t border-slate-200" />
+                  <span className="shrink-0 mx-3 text-[11px] font-semibold uppercase tracking-wide text-slate-400">
+                    or
+                  </span>
+                  <div className="flex-grow border-t border-slate-200" />
+                </div>
+
+                <GoogleSignInButton
+                  label="Sign up with Google"
+                  disabled={loading}
+                  onSuccess={() => {
+                    setErrorMessage('');
+                    setSuccessMessage('Google account connected! Entering AgriNexus workspace...');
+                  }}
+                  onError={(msg) => {
+                    setSuccessMessage('');
+                    setErrorMessage(msg);
+                  }}
+                />
               </form>
             )}
 

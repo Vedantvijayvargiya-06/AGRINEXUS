@@ -29,7 +29,7 @@ export async function createApp({ dbPath = null, serveFrontend = true } = {}) {
   const app = express();
   app.set('trust proxy', 1);
 
-  // Baseline security headers (iframe-compatible for preview & Netlify embeds)
+  // Baseline security headers (iframe-compatible for preview & Vercel embeds)
   app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
@@ -44,6 +44,7 @@ export async function createApp({ dbPath = null, serveFrontend = true } = {}) {
     if (origin) {
       if (allowedOriginsSet.has(origin)) {
         res.setHeader('Access-Control-Allow-Origin', origin);
+        res.setHeader('Access-Control-Allow-Credentials', 'true');
         res.setHeader('Vary', 'Origin');
         res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
         res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');

@@ -15,6 +15,13 @@ const { ReportingService } = await import('../services/reportingService.js');
 const { AgriNexusAssist } = await import('../services/agrinexusAssist.js');
 const { closeStore, getUserByEmail, getUserByPhone, updateUserApproval, updateUserAuthState, upsertOtpRecord, deleteOtpRecord } = await import('../store.js');
 const { resetRateLimits, generateOtp } = await import('../security.js');
+const {
+  createOAuthState,
+  consumeOAuthState,
+  createSessionTicket,
+  consumeSessionTicket,
+  resetGoogleOAuthStores
+} = await import('../services/googleOAuth.js');
 const { createApp } = await import('../../server.js');
 
 function tempDbPath(prefix) {
@@ -826,5 +833,216 @@ test('Demo OTP flow: exposes inline demo_otp strictly for 6 predefined accounts 
     cleanupDbFiles(dbPath);
   }
 });
+
+test('Google OAuth 2.0 + PKCE: enforces CSRF state binding, exact Origin check, single-use ticket handoff, least-privilege signup, and preserves existing roles', async () => {
+  const dbPath = tempDbPath('agrinexus-google-oauth');
+  const prevEnv = {
+    APP_URL: process.env.APP_URL,
+    GOOGLE_CLIENT_ID: process.env.GOOGLE_CLIENT_ID,
+    GOOGLE_CLIENT_SECRET: process.env.GOOGLE_CLIENT_SECRET
+  };
+  const originalFetch = globalThis.fetch;
+
+  resetGoogleOAuthStores();
+
+  // Unit check: browser-bound CSRF state and single-use session ticket
+  const { state: s1, nonce: n1, codeChallenge: cc1 } = createOAuthState();
+  assert.ok(s1 && n1 && cc1);
+  assert.equal(consumeOAuthState(s1, 'wrong-nonce'), null); // Wrong nonce consumes & rejects
+  assert.equal(consumeOAuthState(s1, n1), null); // Replay fails
+
+  const t1 = createSessionTicket(42);
+  assert.equal(consumeSessionTicket(t1), 42);
+  assert.equal(consumeSessionTicket(t1), null); // Single-use
+
+  // Integration check: start server unconfigured first
+  delete process.env.GOOGLE_CLIENT_ID;
+  delete process.env.GOOGLE_CLIENT_SECRET;
+  process.env.APP_URL = 'https://agrinexus.example.test';
+
+  const { server, baseUrl } = await startServer(dbPath);
+  try {
+    // 1. Unconfigured status and URL endpoint
+    const statusOff = await (await originalFetch(`${baseUrl}/api/auth/google/status`)).json();
+    assert.equal(statusOff.configured, false);
+
+    const urlOff = await originalFetch(`${baseUrl}/api/auth/google/url`);
+    assert.equal(urlOff.status, 503);
+
+    // 2. Configure Google OAuth env vars
+    process.env.GOOGLE_CLIENT_ID = 'test-google-client-id.apps.googleusercontent.com';
+    process.env.GOOGLE_CLIENT_SECRET = 'test-google-client-secret';
+
+    const statusOn = await (await originalFetch(`${baseUrl}/api/auth/google/status`)).json();
+    assert.equal(statusOn.configured, true);
+
+    // Helper to extract cookie value from Set-Cookie array
+    function getCookiePair(resp, name) {
+      const list = resp.headers.getSetCookie ? resp.headers.getSetCookie() : [];
+      for (const raw of list) {
+        const pair = raw.split(';')[0];
+        if (pair.startsWith(`${name}=`)) return pair;
+      }
+      return '';
+    }
+
+    // 3. /google/url returns Google auth URL with PKCE S256 & APP_URL callback + HttpOnly state cookie
+    const urlResp = await originalFetch(`${baseUrl}/api/auth/google/url`);
+    assert.equal(urlResp.status, 200);
+    const { url: authUrlStr } = await urlResp.json();
+    const authUrl = new URL(authUrlStr);
+    assert.equal(authUrl.origin, 'https://accounts.google.com');
+    assert.equal(authUrl.searchParams.get('client_id'), process.env.GOOGLE_CLIENT_ID);
+    assert.equal(authUrl.searchParams.get('redirect_uri'), 'https://agrinexus.example.test/api/auth/google/callback');
+    assert.equal(authUrl.searchParams.get('code_challenge_method'), 'S256');
+    assert.ok(authUrl.searchParams.get('code_challenge'));
+    const stateParam = authUrl.searchParams.get('state');
+    const stateCookie = getCookiePair(urlResp, 'oauth_state_nonce');
+    assert.ok(stateCookie);
+
+    const rawSetCookies = urlResp.headers.getSetCookie();
+    const stateSetCookie = rawSetCookies.find((c) => c.startsWith('oauth_state_nonce='));
+    assert.match(stateSetCookie, /HttpOnly/i);
+    assert.match(stateSetCookie, /SameSite=None/i);
+    assert.match(stateSetCookie, /Secure/i);
+
+    // 4. Callback with missing/wrong cookie fails 400 with OAUTH_AUTH_ERROR HTML
+    const badCb = await originalFetch(
+      `${baseUrl}/api/auth/google/callback?code=fake&state=${encodeURIComponent(stateParam)}`
+    );
+    assert.equal(badCb.status, 400);
+    const badHtml = await badCb.text();
+    assert.ok(badHtml.includes('OAUTH_AUTH_ERROR'));
+
+    // 5. Mock Google token & userinfo endpoints for a brand-new verified Google user
+    const makeIdToken = (claims) => {
+      const h = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT' })).toString('base64url');
+      const p = Buffer.from(JSON.stringify(claims)).toString('base64url');
+      return `${h}.${p}.sig`;
+    };
+    const mockGoogleFetch = (profile) => async (url, init) => {
+      const u = String(url);
+      if (u.startsWith('https://oauth2.googleapis.com/token')) {
+        return new Response(
+          JSON.stringify({
+            access_token: 'mock-google-access-token',
+            id_token: makeIdToken({
+              iss: 'https://accounts.google.com',
+              aud: process.env.GOOGLE_CLIENT_ID,
+              exp: Math.floor(Date.now() / 1000) + 3600,
+              sub: profile.sub,
+              email_verified: profile.email_verified
+            })
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (u.startsWith('https://openidconnect.googleapis.com/v1/userinfo')) {
+        return new Response(JSON.stringify(profile), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' }
+        });
+      }
+      return originalFetch(url, init);
+    };
+
+    const urlResp2 = await originalFetch(`${baseUrl}/api/auth/google/url`);
+    const state2 = new URL((await urlResp2.json()).url).searchParams.get('state');
+    const cookie2 = getCookiePair(urlResp2, 'oauth_state_nonce');
+
+    globalThis.fetch = mockGoogleFetch({
+      sub: 'google-sub-123',
+      email: 'new.google.farmer@gmail.com',
+      email_verified: true,
+      name: 'Google Farmer Test'
+    });
+
+    const goodCb = await originalFetch(
+      `${baseUrl}/api/auth/google/callback?code=authcode123&state=${encodeURIComponent(state2)}`,
+      { headers: { Cookie: cookie2 } }
+    );
+    assert.equal(goodCb.status, 200);
+    const goodHtml = await goodCb.text();
+    assert.ok(goodHtml.includes('OAUTH_AUTH_SUCCESS'));
+    assert.ok(!goodHtml.includes('access_token'), 'Callback HTML must never leak tokens');
+    const ticketCookie = getCookiePair(goodCb, 'agrinexus_oauth_sid');
+    assert.ok(ticketCookie);
+
+    // 6. Session handoff strictly enforces exact APP_URL Origin
+    const badOriginSession = await originalFetch(`${baseUrl}/api/auth/google/session`, {
+      method: 'POST',
+      headers: { Cookie: ticketCookie, Origin: 'https://evil.example.com' }
+    });
+    assert.equal(badOriginSession.status, 403);
+
+    const goodSession = await originalFetch(`${baseUrl}/api/auth/google/session`, {
+      method: 'POST',
+      headers: { Cookie: ticketCookie, Origin: 'https://agrinexus.example.test' }
+    });
+    assert.equal(goodSession.status, 200);
+    const sessionJson = await goodSession.json();
+    assert.ok(sessionJson.access_token);
+    assert.equal(sessionJson.user.role, 'farmer'); // Least-privilege public signup
+    assert.equal(sessionJson.user.email, 'new.google.farmer@gmail.com');
+
+    // Replay of the same session ticket fails 401
+    const replaySession = await originalFetch(`${baseUrl}/api/auth/google/session`, {
+      method: 'POST',
+      headers: { Cookie: ticketCookie, Origin: 'https://agrinexus.example.test' }
+    });
+    assert.equal(replaySession.status, 401);
+
+    // 7. Existing admin keeps admin role when signing in via verified Google email
+    const urlResp3 = await originalFetch(`${baseUrl}/api/auth/google/url`);
+    const state3 = new URL((await urlResp3.json()).url).searchParams.get('state');
+    const cookie3 = getCookiePair(urlResp3, 'oauth_state_nonce');
+    globalThis.fetch = mockGoogleFetch({
+      sub: 'google-sub-admin',
+      email: 'superadmin@agrinexus.gov.in',
+      email_verified: true,
+      name: 'System Administrator'
+    });
+    const adminCb = await originalFetch(
+      `${baseUrl}/api/auth/google/callback?code=authcode456&state=${encodeURIComponent(state3)}`,
+      { headers: { Cookie: cookie3 } }
+    );
+    assert.equal(adminCb.status, 200);
+    const adminTicket = getCookiePair(adminCb, 'agrinexus_oauth_sid');
+    const adminSession = await (
+      await originalFetch(`${baseUrl}/api/auth/google/session`, {
+        method: 'POST',
+        headers: { Cookie: adminTicket, Origin: 'https://agrinexus.example.test' }
+      })
+    ).json();
+    assert.equal(adminSession.user.role, 'admin');
+
+    // 8. Unverified Google email is rejected cleanly
+    const urlResp4 = await originalFetch(`${baseUrl}/api/auth/google/url`);
+    const state4 = new URL((await urlResp4.json()).url).searchParams.get('state');
+    const cookie4 = getCookiePair(urlResp4, 'oauth_state_nonce');
+    globalThis.fetch = mockGoogleFetch({
+      sub: 'google-sub-unverified',
+      email: 'unverified@gmail.com',
+      email_verified: false,
+      name: 'Unverified User'
+    });
+    const unverifiedCb = await originalFetch(
+      `${baseUrl}/api/auth/google/callback?code=authcode789&state=${encodeURIComponent(state4)}`,
+      { headers: { Cookie: cookie4 } }
+    );
+    assert.equal(unverifiedCb.status, 400);
+    assert.ok((await unverifiedCb.text()).includes('OAUTH_AUTH_ERROR'));
+  } finally {
+    globalThis.fetch = originalFetch;
+    for (const [k, v] of Object.entries(prevEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    resetGoogleOAuthStores();
+    await stopServer(server);
+    cleanupDbFiles(dbPath);
+  }
+});
+
 
 

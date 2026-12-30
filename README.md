@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <a href="https://agrinexusdemo.netlify.app/">Live Website</a> •
+  <a href="https://agrinexus-ine4.onrender.com/">Live Backend & App</a> •
   <a href="https://github.com/Vedantvijayvargiya-06/AGRINEXUS">GitHub Repository</a>
 </p>
 
@@ -94,7 +94,7 @@ AgriNexus strictly separates illustrative baseline data from operational market 
 | **Database** | Built-in `node:sqlite` (`DatabaseSync`) with Write-Ahead Logging (`WAL`), `PRAGMA foreign_keys = ON`, `busy_timeout = 5000` |
 | **Auth & Security** | `jsonwebtoken` `^9.0.2` (HS256), Node `crypto` (`PBKDF2-HMAC-SHA256`, 100,000 iterations + `timingSafeEqual`), in-memory rate limiting |
 | **Testing** | Node built-in test runner (`node --test`), Playwright `^1.65.1` (headless Chromium E2E) |
-| **Hosting** | Netlify (Frontend SPA + `/api/*` proxy via `netlify.toml`), Render (Node.js web service + Persistent Disk) |
+| **Hosting** | Vercel (Frontend SPA + `/api/*` proxy via `vercel.json`), Render (Node.js web service + Persistent Disk) |
 
 ---
 
@@ -107,7 +107,7 @@ AgriNexus strictly separates illustrative baseline data from operational market 
 |  - Offline queue (OfflineSyncContext) & EN/HI i18n                |
 |  - Lazy-loaded Views, Modals, & ErrorBoundary                     |
 +---------------------------------+---------------------------------+
-                                  | HTTPS (/api/* proxy on Netlify)
+                                  | HTTPS (/api/* proxy on Vercel)
                                   v
 +-------------------------------------------------------------------+
 |                   Express 4 API Server (server.js)                |
@@ -179,7 +179,7 @@ AGRINEXUS/
 │       ├── context/               # AuthContext.jsx, LanguageContext.jsx, OfflineSyncContext.jsx
 │       ├── i18n/                  # translations.js (English & Hindi UI strings)
 │       └── utils/                 # api.js (memory token & authorized fetch helper)
-├── netlify.toml                   # Netlify SPA build & Render /api/* proxy config
+├── vercel.json                    # Vercel SPA build & Render /api/* proxy config
 ├── package.json                   # Scripts & dependencies
 ├── package-lock.json              # npm lockfile
 └── .env.example                   # Environment variable template
@@ -308,14 +308,21 @@ The E2E suite verifies farmer signup, memory-only JWT storage, harvest batch cre
    - `DEMO_MODE=false`
    - `DATABASE_PATH=/var/data/agrinexus.db`
    - `JWT_SECRET_KEY=<strong-random-secret-at-least-32-chars>`
-   - `CORS_ALLOWED_ORIGINS=https://agrinexusdemo.netlify.app,https://agrinexus-ine4.onrender.com`
+   - `APP_URL=https://<your-project>.vercel.app` *(used to build the Google OAuth callback URL)*
+   - `CORS_ALLOWED_ORIGINS=https://<your-project>.vercel.app,https://agrinexus-ine4.onrender.com`
+   - `DEMO_OTP_DISPLAY_ENABLED=true` *(demo deployments only; keep `false` in production)*
+   - `GOOGLE_CLIENT_ID=<your-google-oauth-client-id>` *(optional, for Google Sign-In)*
+   - `GOOGLE_CLIENT_SECRET=<your-google-oauth-client-secret>` *(optional, server-side only)*
    - `ADMIN_BOOTSTRAP_PASSWORD=<strong-initial-admin-password>` *(optional; otherwise claim once on first boot)*
 
-### Frontend Deployment — Netlify
-Configured in `netlify.toml`:
-1. **Build Command**: `npm install --include=dev && npm run build`
-2. **Publish Directory**: `frontend/dist`
-3. **API Proxy & SPA Routing**: `netlify.toml` proxies `/api/*` requests to `https://agrinexus-ine4.onrender.com/api/:splat` (`status = 200`, `force = true`) and falls back `/*` to `/index.html`. If your backend URL changes, update `to` in `netlify.toml` and `CORS_ALLOWED_ORIGINS` on Render.
+### Frontend Deployment — Vercel
+Configured in `vercel.json`:
+1. Import `Vedantvijayvargiya-06/AGRINEXUS` into Vercel. Vercel automatically reads `vercel.json`.
+2. **Framework Preset**: `Other` (`"framework": null` prevents auto-detecting root `server.js` as a serverless function)
+3. **Install / Build Command**: `npm install --include=dev` and `npm run build`
+4. **Output Directory**: `frontend/dist`
+5. **API Proxy & SPA Routing**: `vercel.json` rewrites `/api/:path*` requests to `https://agrinexus-ine4.onrender.com/api/:path*` before falling back `/(.*)` to `/index.html`. If your backend URL changes, update `destination` in `vercel.json`, plus `APP_URL` and `CORS_ALLOWED_ORIGINS` on Render.
+6. **Google Sign-In Setup (After Vercel Assigns Your Domain)**: Add `https://<your-project>.vercel.app` to **Authorized JavaScript origins** and `https://<your-project>.vercel.app/api/auth/google/callback` to **Authorized redirect URIs** in Google Cloud Console.
 
 ---
 
@@ -334,7 +341,8 @@ Configured in `netlify.toml`:
 
 | Resource | URL |
 |---|---|
-| **Live Application** | https://agrinexusdemo.netlify.app/ |
+| **Backend Service (Render)** | https://agrinexus-ine4.onrender.com/ |
+| **Frontend Deployment (Vercel)** | Configured via `vercel.json` (set your `*.vercel.app` URL after deploying) |
 | **GitHub Repository** | https://github.com/Vedantvijayvargiya-06/AGRINEXUS |
 
 ---

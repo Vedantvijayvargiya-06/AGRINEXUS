@@ -61,7 +61,8 @@ export async function apiFetch(url, options = {}) {
     urlStr.startsWith('/api') &&
     !urlStr.includes('/api/auth/login') &&
     !urlStr.includes('/api/auth/signup') &&
-    !urlStr.includes('/api/auth/admin-setup')
+    !urlStr.includes('/api/auth/admin-setup') &&
+    !urlStr.includes('/api/auth/google')
   ) {
     window.dispatchEvent(new CustomEvent('agrinexus:unauthorized'));
   }
