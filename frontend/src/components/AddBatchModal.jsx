@@ -289,7 +289,7 @@ export default function AddBatchModal({ isOpen, onClose, onBatchAdded }) {
         }, 1200);
       } else {
         const errData = await res.json().catch(() => ({}));
-        setErrorMsg(errData.detail || `Registration failed with server status ${res.status}.`);
+        setErrorMsg(errData.detail || "Couldn't register your harvest right now. Please try again.");
         setIsSubmitting(false);
       }
     } catch (err) {
@@ -349,24 +349,24 @@ export default function AddBatchModal({ isOpen, onClose, onBatchAdded }) {
 
           {/* Crop Selection Cards */}
           <div>
-            <div className="flex items-center justify-between gap-2 mb-2">
+            <div className="flex flex-wrap items-center justify-between gap-1.5 mb-2">
               <label className="block text-xs font-semibold text-slate-700">
                 Select Harvest / Crop Type ({visibleCrops.length})
               </label>
-              <span className="text-[10px] font-semibold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-md border border-emerald-200">
+              <span className="text-[10px] font-semibold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-md border border-emerald-200 whitespace-nowrap">
                 {selectedCropObj.category}: {lang === 'hi' ? selectedCropObj.name_hi : selectedCropObj.name}
               </span>
             </div>
 
-            <div className="flex flex-wrap gap-1.5 mb-2.5">
+            <div className="flex items-center gap-1.5 mb-2.5 overflow-x-auto pb-1">
               {CROP_CATEGORIES.map((cat) => (
                 <button
                   key={cat}
                   type="button"
                   onClick={() => setSelectedCategory(cat)}
-                  className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-all ${
+                  className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-all whitespace-nowrap shrink-0 ${
                     selectedCategory === cat
-                      ? 'bg-emerald-600 text-white border-emerald-600'
+                      ? 'bg-emerald-600 text-white border-emerald-600 shadow-sm'
                       : 'bg-white text-slate-600 border-slate-200 hover:border-emerald-300'
                   }`}
                 >
@@ -375,7 +375,7 @@ export default function AddBatchModal({ isOpen, onClose, onBatchAdded }) {
               ))}
             </div>
 
-            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 max-h-48 overflow-y-auto pr-1">
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 max-h-52 overflow-y-auto pr-1">
               {visibleCrops.map((c) => (
                 <button
                   type="button"
@@ -386,16 +386,16 @@ export default function AddBatchModal({ isOpen, onClose, onBatchAdded }) {
                       setAmbientTemp(c.defaultTemp);
                     }
                   }}
-                  className={`p-2 sm:p-2.5 rounded-xl border text-left flex items-center space-x-2 transition-all min-w-0 ${
+                  className={`p-2.5 rounded-xl border text-left flex items-center space-x-2 transition-all min-w-0 ${
                     crop === c.id
                       ? 'border-emerald-500 bg-emerald-50/70 shadow-sm ring-2 ring-emerald-500/20'
                       : 'border-slate-200 hover:border-slate-300 hover:bg-slate-50'
                   }`}
                 >
-                  <span className="text-xl sm:text-2xl shrink-0">{c.icon}</span>
+                  <span className="text-xl shrink-0">{c.icon}</span>
                   <div className="min-w-0">
                     <p className="font-bold text-slate-900 text-xs truncate">{lang === 'hi' ? c.name_hi : c.name}</p>
-                    <p className="text-[10px] text-slate-500 truncate">{c.category} • {c.shelfLife}</p>
+                    <p className="text-[10px] text-slate-500 truncate">{c.shelfLife}</p>
                   </div>
                 </button>
               ))}

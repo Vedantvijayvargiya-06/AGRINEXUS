@@ -447,7 +447,7 @@ export async function fetchAgmarknetLivePrices({ crop = '', state = '', limit = 
   const { apiKey, resourceId, configured } = getLiveMarketConfig();
   if (!configured) {
     const err = new Error(
-      'Live Agmarknet API key (DATA_GOV_API_KEY) is not configured on this server.'
+      'Live mandi prices are temporarily unavailable right now. Please try again later.'
     );
     err.status = 503;
     throw err;
@@ -473,7 +473,7 @@ export async function fetchAgmarknetLivePrices({ crop = '', state = '', limit = 
       headers: { Accept: 'application/json' }
     });
     if (!resp.ok) {
-      const err = new Error(`Agmarknet upstream returned HTTP ${resp.status}.`);
+      const err = new Error('Could not refresh live mandi prices right now. Please try again shortly.');
       err.status = 502;
       throw err;
     }
@@ -492,7 +492,7 @@ export async function fetchAgmarknetLivePrices({ crop = '', state = '', limit = 
     return normalized;
   } catch (err) {
     if (err.status) throw err;
-    const wrapped = new Error('Unable to reach Agmarknet live mandi API right now.');
+    const wrapped = new Error('Live mandi prices are taking longer than usual to load. Please try again shortly.');
     wrapped.status = 502;
     throw wrapped;
   } finally {

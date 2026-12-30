@@ -1237,6 +1237,9 @@ test('Live Agmarknet market sync converts ₹/quintal to ₹/kg, preserves FPO o
       body: JSON.stringify({})
     });
     assert.equal(syncOff.status, 503);
+    const syncOffJson = await syncOff.json();
+    assert.ok(!/DATA_GOV_API_KEY|Render/i.test(syncOffJson.detail || ''), `Leaked internal jargon: ${syncOffJson.detail}`);
+    assert.match(syncOffJson.detail || '', /temporarily unavailable/i);
 
     // 2. Apply an FPO override on an existing entry to ensure live sync preserves it
     const fpoOtp = await (

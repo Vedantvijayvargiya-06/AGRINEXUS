@@ -135,7 +135,7 @@ router.post('/sync-live', requireAuth, async (req, res, next) => {
     if (!configured) {
       throw new HttpError(
         503,
-        'Live Agmarknet API key (DATA_GOV_API_KEY) is not configured on this server. Add DATA_GOV_API_KEY on Render to enable live mandi sync.'
+        'Live mandi prices are temporarily unavailable right now. Please try again later.'
       );
     }
 
@@ -147,7 +147,10 @@ router.post('/sync-live', requireAuth, async (req, res, next) => {
     try {
       liveEntries = await fetchAgmarknetLivePrices({ crop, state, limit });
     } catch (err) {
-      throw new HttpError(err.status || 502, err.message || 'Failed to sync live mandi prices.');
+      throw new HttpError(
+        err.status || 502,
+        err.message || 'Could not refresh live mandi prices right now. Please try again shortly.'
+      );
     }
 
     if (liveEntries.length === 0) {
@@ -156,7 +159,7 @@ router.post('/sync-live', requireAuth, async (req, res, next) => {
         skipped_overrides: 0,
         source: 'agmarknet_live',
         fetched_at: new Date().toISOString(),
-        message: 'Agmarknet returned no matching records for the requested filter.'
+        message: 'No matching mandi rates are available right now. Please try again shortly.'
       });
     }
 
@@ -164,11 +167,7 @@ router.post('/sync-live', requireAuth, async (req, res, next) => {
     return res.json({
       ...result,
       source: 'agmarknet_live',
-      message: `Synced ${result.synced_count} live Agmarknet mandi price(s)${
-        result.skipped_overrides > 0
-          ? ` (${result.skipped_overrides} FPO Override(s) preserved)`
-          : ''
-      }.`
+      message: `Updated ${result.synced_count} live mandi price${result.synced_count === 1 ? '' : 's'}.`
     });
   } catch (err) {
     next(err);
