@@ -6,15 +6,37 @@ import { apiFetch } from '../utils/api';
 import { fetchCurrentLocation, fetchTemperatureForLocality, isGeolocationSupported } from '../utils/location';
 import { X, Upload, Thermometer, Calendar, MapPin, LocateFixed, RefreshCw, Scale, Sparkles, CheckCircle2, AlertCircle, Loader2 } from 'lucide-react';
 
+const CROP_CATEGORIES = ['All', 'Vegetables', 'Fruits', 'Grains', 'Pulses', 'Oilseeds', 'Spices'];
+
 const CROPS = [
-  { id: 'Tomato', name: 'Tomato', name_hi: 'टमाटर', defaultTemp: 28, shelfLife: '6 Days', icon: '🍅' },
-  { id: 'Onion', name: 'Onion', name_hi: 'प्याज', defaultTemp: 26, shelfLife: '30 Days', icon: '🧅' },
-  { id: 'Potato', name: 'Potato', name_hi: 'आलू', defaultTemp: 24, shelfLife: '40 Days', icon: '🥔' },
-  { id: 'Mango', name: 'Mango', name_hi: 'आम', defaultTemp: 29, shelfLife: '7 Days', icon: '🥭' },
-  { id: 'Apple', name: 'Apple', name_hi: 'सेब', defaultTemp: 20, shelfLife: '21 Days', icon: '🍎' },
-  { id: 'Banana', name: 'Banana', name_hi: 'केला', defaultTemp: 27, shelfLife: '5 Days', icon: '🍌' },
-  { id: 'Cauliflower', name: 'Cauliflower', name_hi: 'फूलगोभी', defaultTemp: 25, shelfLife: '5 Days', icon: '🥦' },
-  { id: 'Guava', name: 'Guava', name_hi: 'अमरूद', defaultTemp: 27, shelfLife: '6 Days', icon: '🍐' }
+  // Vegetables
+  { id: 'Tomato', category: 'Vegetables', name: 'Tomato', name_hi: 'टमाटर', defaultTemp: 28, shelfLife: '6 Days', icon: '🍅' },
+  { id: 'Onion', category: 'Vegetables', name: 'Onion', name_hi: 'प्याज', defaultTemp: 26, shelfLife: '30 Days', icon: '🧅' },
+  { id: 'Potato', category: 'Vegetables', name: 'Potato', name_hi: 'आलू', defaultTemp: 24, shelfLife: '40 Days', icon: '🥔' },
+  { id: 'Cauliflower', category: 'Vegetables', name: 'Cauliflower', name_hi: 'फूलगोभी', defaultTemp: 25, shelfLife: '4 Days', icon: '🥦' },
+  // Fruits
+  { id: 'Mango', category: 'Fruits', name: 'Mango', name_hi: 'आम', defaultTemp: 29, shelfLife: '7 Days', icon: '🥭' },
+  { id: 'Apple', category: 'Fruits', name: 'Apple', name_hi: 'सेब', defaultTemp: 20, shelfLife: '21 Days', icon: '🍎' },
+  { id: 'Banana', category: 'Fruits', name: 'Banana', name_hi: 'केला', defaultTemp: 27, shelfLife: '5 Days', icon: '🍌' },
+  { id: 'Guava', category: 'Fruits', name: 'Guava', name_hi: 'अमरूद', defaultTemp: 27, shelfLife: '5 Days', icon: '🍐' },
+  // Grains
+  { id: 'Wheat', category: 'Grains', name: 'Wheat', name_hi: 'गेहूँ', defaultTemp: 24, shelfLife: '180 Days', icon: '🌾' },
+  { id: 'Rice', category: 'Grains', name: 'Rice', name_hi: 'धान / चावल', defaultTemp: 24, shelfLife: '180 Days', icon: '🍚' },
+  { id: 'Maize', category: 'Grains', name: 'Maize', name_hi: 'मक्का', defaultTemp: 24, shelfLife: '150 Days', icon: '🌽' },
+  { id: 'Bajra', category: 'Grains', name: 'Bajra', name_hi: 'बाजरा', defaultTemp: 25, shelfLife: '150 Days', icon: '🌾' },
+  // Pulses
+  { id: 'Chana', category: 'Pulses', name: 'Chana', name_hi: 'चना', defaultTemp: 24, shelfLife: '180 Days', icon: '🫘' },
+  { id: 'Toor Dal', category: 'Pulses', name: 'Toor Dal', name_hi: 'अरहर / तूर', defaultTemp: 24, shelfLife: '180 Days', icon: '🥣' },
+  { id: 'Moong', category: 'Pulses', name: 'Moong', name_hi: 'मूंग दाल', defaultTemp: 24, shelfLife: '160 Days', icon: '🫛' },
+  { id: 'Masoor', category: 'Pulses', name: 'Masoor', name_hi: 'मसूर दाल', defaultTemp: 24, shelfLife: '180 Days', icon: '🫘' },
+  // Oilseeds
+  { id: 'Soybean', category: 'Oilseeds', name: 'Soybean', name_hi: 'सोयाबीन', defaultTemp: 24, shelfLife: '150 Days', icon: '🫘' },
+  { id: 'Mustard', category: 'Oilseeds', name: 'Mustard', name_hi: 'सरसों', defaultTemp: 24, shelfLife: '180 Days', icon: '🌼' },
+  { id: 'Groundnut', category: 'Oilseeds', name: 'Groundnut', name_hi: 'मूंगफली', defaultTemp: 23, shelfLife: '120 Days', icon: '🥜' },
+  // Spices
+  { id: 'Turmeric', category: 'Spices', name: 'Turmeric', name_hi: 'हल्दी', defaultTemp: 24, shelfLife: '180 Days', icon: '🟡' },
+  { id: 'Chilli', category: 'Spices', name: 'Chilli', name_hi: 'मिर्च', defaultTemp: 24, shelfLife: '90 Days', icon: '🌶️' },
+  { id: 'Coriander', category: 'Spices', name: 'Coriander', name_hi: 'धनिया', defaultTemp: 24, shelfLife: '150 Days', icon: '🌿' }
 ];
 
 export default function AddBatchModal({ isOpen, onClose, onBatchAdded }) {
@@ -23,6 +45,7 @@ export default function AddBatchModal({ isOpen, onClose, onBatchAdded }) {
   const { effectiveOnline, queueAction } = useOfflineSync();
 
   const profileLocality = (currentUser?.locality || 'Kolar').split(',')[0].trim() || 'Kolar';
+  const [selectedCategory, setSelectedCategory] = useState('All');
   const [crop, setCrop] = useState('Tomato');
   const [variety, setVariety] = useState('Arka Rakshak (Hybrid)');
   const [quantityKg, setQuantityKg] = useState(1000);
@@ -285,6 +308,10 @@ export default function AddBatchModal({ isOpen, onClose, onBatchAdded }) {
     }
   };
 
+  const visibleCrops =
+    selectedCategory === 'All'
+      ? CROPS
+      : CROPS.filter((c) => c.category === selectedCategory);
   const selectedCropObj = CROPS.find(c => c.id === crop) || CROPS[0];
 
   return (
@@ -322,9 +349,34 @@ export default function AddBatchModal({ isOpen, onClose, onBatchAdded }) {
 
           {/* Crop Selection Cards */}
           <div>
-            <label className="block text-xs font-semibold text-slate-700 mb-2">Select Crop Type</label>
-            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-              {CROPS.map((c) => (
+            <div className="flex items-center justify-between gap-2 mb-2">
+              <label className="block text-xs font-semibold text-slate-700">
+                Select Harvest / Crop Type ({visibleCrops.length})
+              </label>
+              <span className="text-[10px] font-semibold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-md border border-emerald-200">
+                {selectedCropObj.category}: {lang === 'hi' ? selectedCropObj.name_hi : selectedCropObj.name}
+              </span>
+            </div>
+
+            <div className="flex flex-wrap gap-1.5 mb-2.5">
+              {CROP_CATEGORIES.map((cat) => (
+                <button
+                  key={cat}
+                  type="button"
+                  onClick={() => setSelectedCategory(cat)}
+                  className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-all ${
+                    selectedCategory === cat
+                      ? 'bg-emerald-600 text-white border-emerald-600'
+                      : 'bg-white text-slate-600 border-slate-200 hover:border-emerald-300'
+                  }`}
+                >
+                  {cat}
+                </button>
+              ))}
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 max-h-48 overflow-y-auto pr-1">
+              {visibleCrops.map((c) => (
                 <button
                   type="button"
                   key={c.id}
@@ -343,7 +395,7 @@ export default function AddBatchModal({ isOpen, onClose, onBatchAdded }) {
                   <span className="text-xl sm:text-2xl shrink-0">{c.icon}</span>
                   <div className="min-w-0">
                     <p className="font-bold text-slate-900 text-xs truncate">{lang === 'hi' ? c.name_hi : c.name}</p>
-                    <p className="text-[10px] text-slate-500 truncate">{c.shelfLife}</p>
+                    <p className="text-[10px] text-slate-500 truncate">{c.category} • {c.shelfLife}</p>
                   </div>
                 </button>
               ))}
@@ -378,7 +430,7 @@ export default function AddBatchModal({ isOpen, onClose, onBatchAdded }) {
                 value={variety}
                 onChange={(e) => setVariety(e.target.value)}
                 className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500"
-                placeholder="e.g. Arka Rakshak, Desi Standard"
+                placeholder="e.g. Arka Rakshak, Sharbati Wheat, Kabuli Chana"
               />
             </div>
           </div>

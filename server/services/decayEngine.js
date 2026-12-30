@@ -1,6 +1,7 @@
 export const DEFAULT_CROP_PROFILES = {
   Tomato: {
     name_hi: 'टमाटर',
+    category: 'Vegetables',
     base_shelf_life_hours: 144.0,
     optimal_temp_c: 12.0,
     base_fresh_price_per_kg: 28.0,
@@ -13,6 +14,7 @@ export const DEFAULT_CROP_PROFILES = {
   },
   Onion: {
     name_hi: 'प्याज',
+    category: 'Vegetables',
     base_shelf_life_hours: 720.0,
     optimal_temp_c: 22.0,
     base_fresh_price_per_kg: 35.0,
@@ -25,6 +27,7 @@ export const DEFAULT_CROP_PROFILES = {
   },
   Potato: {
     name_hi: 'आलू',
+    category: 'Vegetables',
     base_shelf_life_hours: 960.0,
     optimal_temp_c: 10.0,
     base_fresh_price_per_kg: 20.0,
@@ -35,8 +38,22 @@ export const DEFAULT_CROP_PROFILES = {
     q10_factor: 1.5,
     spoilage_threshold_hrs: 800.0
   },
+  Cauliflower: {
+    name_hi: 'फूलगोभी',
+    category: 'Vegetables',
+    base_shelf_life_hours: 96.0,
+    optimal_temp_c: 5.0,
+    base_fresh_price_per_kg: 22.0,
+    processing_rate_per_kg: 16.0,
+    processing_cost_per_kg: 3.5,
+    cold_storage_rate_per_day_kg: 0.45,
+    transport_base_per_kg_km: 0.038,
+    q10_factor: 2.3,
+    spoilage_threshold_hrs: 72.0
+  },
   Mango: {
     name_hi: 'आम',
+    category: 'Fruits',
     base_shelf_life_hours: 168.0,
     optimal_temp_c: 13.0,
     base_fresh_price_per_kg: 65.0,
@@ -49,6 +66,7 @@ export const DEFAULT_CROP_PROFILES = {
   },
   Apple: {
     name_hi: 'सेब',
+    category: 'Fruits',
     base_shelf_life_hours: 504.0,
     optimal_temp_c: 4.0,
     base_fresh_price_per_kg: 90.0,
@@ -61,6 +79,7 @@ export const DEFAULT_CROP_PROFILES = {
   },
   Banana: {
     name_hi: 'केला',
+    category: 'Fruits',
     base_shelf_life_hours: 120.0,
     optimal_temp_c: 14.0,
     base_fresh_price_per_kg: 24.0,
@@ -71,20 +90,9 @@ export const DEFAULT_CROP_PROFILES = {
     q10_factor: 2.1,
     spoilage_threshold_hrs: 96.0
   },
-  Cauliflower: {
-    name_hi: 'फूलगोभी',
-    base_shelf_life_hours: 96.0,
-    optimal_temp_c: 5.0,
-    base_fresh_price_per_kg: 22.0,
-    processing_rate_per_kg: 16.0,
-    processing_cost_per_kg: 3.5,
-    cold_storage_rate_per_day_kg: 0.45,
-    transport_base_per_kg_km: 0.038,
-    q10_factor: 2.3,
-    spoilage_threshold_hrs: 72.0
-  },
   Guava: {
     name_hi: 'अमरूद',
+    category: 'Fruits',
     base_shelf_life_hours: 120.0,
     optimal_temp_c: 10.0,
     base_fresh_price_per_kg: 30.0,
@@ -94,6 +102,188 @@ export const DEFAULT_CROP_PROFILES = {
     transport_base_per_kg_km: 0.035,
     q10_factor: 2.0,
     spoilage_threshold_hrs: 96.0
+  },
+  Wheat: {
+    name_hi: 'गेहूँ',
+    category: 'Grains',
+    base_shelf_life_hours: 4320.0,
+    optimal_temp_c: 18.0,
+    base_fresh_price_per_kg: 26.0,
+    processing_rate_per_kg: 32.0,
+    processing_cost_per_kg: 3.0,
+    cold_storage_rate_per_day_kg: 0.08,
+    transport_base_per_kg_km: 0.02,
+    q10_factor: 1.2,
+    spoilage_threshold_hrs: 3600.0
+  },
+  Rice: {
+    name_hi: 'धान / चावल',
+    category: 'Grains',
+    base_shelf_life_hours: 4320.0,
+    optimal_temp_c: 18.0,
+    base_fresh_price_per_kg: 34.0,
+    processing_rate_per_kg: 40.0,
+    processing_cost_per_kg: 4.0,
+    cold_storage_rate_per_day_kg: 0.08,
+    transport_base_per_kg_km: 0.02,
+    q10_factor: 1.2,
+    spoilage_threshold_hrs: 3600.0
+  },
+  Maize: {
+    name_hi: 'मक्का',
+    category: 'Grains',
+    base_shelf_life_hours: 3600.0,
+    optimal_temp_c: 18.0,
+    base_fresh_price_per_kg: 22.0,
+    processing_rate_per_kg: 27.0,
+    processing_cost_per_kg: 2.8,
+    cold_storage_rate_per_day_kg: 0.09,
+    transport_base_per_kg_km: 0.022,
+    q10_factor: 1.25,
+    spoilage_threshold_hrs: 3000.0
+  },
+  Bajra: {
+    name_hi: 'बाजरा',
+    category: 'Grains',
+    base_shelf_life_hours: 3600.0,
+    optimal_temp_c: 20.0,
+    base_fresh_price_per_kg: 25.0,
+    processing_rate_per_kg: 30.0,
+    processing_cost_per_kg: 3.0,
+    cold_storage_rate_per_day_kg: 0.08,
+    transport_base_per_kg_km: 0.02,
+    q10_factor: 1.2,
+    spoilage_threshold_hrs: 3000.0
+  },
+  Chana: {
+    name_hi: 'चना',
+    category: 'Pulses',
+    base_shelf_life_hours: 4320.0,
+    optimal_temp_c: 18.0,
+    base_fresh_price_per_kg: 62.0,
+    processing_rate_per_kg: 76.0,
+    processing_cost_per_kg: 5.0,
+    cold_storage_rate_per_day_kg: 0.1,
+    transport_base_per_kg_km: 0.02,
+    q10_factor: 1.2,
+    spoilage_threshold_hrs: 3600.0
+  },
+  'Toor Dal': {
+    name_hi: 'अरहर / तूर दाल',
+    category: 'Pulses',
+    base_shelf_life_hours: 4320.0,
+    optimal_temp_c: 18.0,
+    base_fresh_price_per_kg: 110.0,
+    processing_rate_per_kg: 128.0,
+    processing_cost_per_kg: 6.5,
+    cold_storage_rate_per_day_kg: 0.12,
+    transport_base_per_kg_km: 0.022,
+    q10_factor: 1.2,
+    spoilage_threshold_hrs: 3600.0
+  },
+  Moong: {
+    name_hi: 'मूंग दाल',
+    category: 'Pulses',
+    base_shelf_life_hours: 3840.0,
+    optimal_temp_c: 18.0,
+    base_fresh_price_per_kg: 88.0,
+    processing_rate_per_kg: 102.0,
+    processing_cost_per_kg: 5.5,
+    cold_storage_rate_per_day_kg: 0.11,
+    transport_base_per_kg_km: 0.022,
+    q10_factor: 1.2,
+    spoilage_threshold_hrs: 3200.0
+  },
+  Masoor: {
+    name_hi: 'मसूर दाल',
+    category: 'Pulses',
+    base_shelf_life_hours: 4320.0,
+    optimal_temp_c: 18.0,
+    base_fresh_price_per_kg: 74.0,
+    processing_rate_per_kg: 88.0,
+    processing_cost_per_kg: 5.0,
+    cold_storage_rate_per_day_kg: 0.1,
+    transport_base_per_kg_km: 0.022,
+    q10_factor: 1.2,
+    spoilage_threshold_hrs: 3600.0
+  },
+  Soybean: {
+    name_hi: 'सोयाबीन',
+    category: 'Oilseeds',
+    base_shelf_life_hours: 3600.0,
+    optimal_temp_c: 18.0,
+    base_fresh_price_per_kg: 46.0,
+    processing_rate_per_kg: 56.0,
+    processing_cost_per_kg: 4.5,
+    cold_storage_rate_per_day_kg: 0.1,
+    transport_base_per_kg_km: 0.022,
+    q10_factor: 1.25,
+    spoilage_threshold_hrs: 3000.0
+  },
+  Mustard: {
+    name_hi: 'सरसों',
+    category: 'Oilseeds',
+    base_shelf_life_hours: 4320.0,
+    optimal_temp_c: 18.0,
+    base_fresh_price_per_kg: 58.0,
+    processing_rate_per_kg: 72.0,
+    processing_cost_per_kg: 5.5,
+    cold_storage_rate_per_day_kg: 0.1,
+    transport_base_per_kg_km: 0.022,
+    q10_factor: 1.2,
+    spoilage_threshold_hrs: 3600.0
+  },
+  Groundnut: {
+    name_hi: 'मूंगफली',
+    category: 'Oilseeds',
+    base_shelf_life_hours: 2880.0,
+    optimal_temp_c: 15.0,
+    base_fresh_price_per_kg: 66.0,
+    processing_rate_per_kg: 80.0,
+    processing_cost_per_kg: 6.0,
+    cold_storage_rate_per_day_kg: 0.12,
+    transport_base_per_kg_km: 0.024,
+    q10_factor: 1.3,
+    spoilage_threshold_hrs: 2400.0
+  },
+  Turmeric: {
+    name_hi: 'हल्दी',
+    category: 'Spices',
+    base_shelf_life_hours: 4320.0,
+    optimal_temp_c: 20.0,
+    base_fresh_price_per_kg: 135.0,
+    processing_rate_per_kg: 170.0,
+    processing_cost_per_kg: 10.0,
+    cold_storage_rate_per_day_kg: 0.15,
+    transport_base_per_kg_km: 0.025,
+    q10_factor: 1.15,
+    spoilage_threshold_hrs: 3600.0
+  },
+  Chilli: {
+    name_hi: 'लाल मिर्च',
+    category: 'Spices',
+    base_shelf_life_hours: 2880.0,
+    optimal_temp_c: 16.0,
+    base_fresh_price_per_kg: 150.0,
+    processing_rate_per_kg: 185.0,
+    processing_cost_per_kg: 11.0,
+    cold_storage_rate_per_day_kg: 0.18,
+    transport_base_per_kg_km: 0.025,
+    q10_factor: 1.2,
+    spoilage_threshold_hrs: 2400.0
+  },
+  Coriander: {
+    name_hi: 'धनिया',
+    category: 'Spices',
+    base_shelf_life_hours: 3600.0,
+    optimal_temp_c: 18.0,
+    base_fresh_price_per_kg: 82.0,
+    processing_rate_per_kg: 105.0,
+    processing_cost_per_kg: 8.0,
+    cold_storage_rate_per_day_kg: 0.12,
+    transport_base_per_kg_km: 0.025,
+    q10_factor: 1.2,
+    spoilage_threshold_hrs: 3000.0
   }
 };
 

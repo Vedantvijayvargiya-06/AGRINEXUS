@@ -8,11 +8,12 @@ import path from 'node:path';
 process.env.JWT_SECRET_KEY =
   process.env.JWT_SECRET_KEY || 'test-only-super-secret-key-with-at-least-32-chars';
 
-const { DecayEngine } = await import('../services/decayEngine.js');
+const { DecayEngine, DEFAULT_CROP_PROFILES } = await import('../services/decayEngine.js');
 const { DecisionEngine } = await import('../services/decisionEngine.js');
 const { ClusterOptimizer } = await import('../services/clusterOptimizer.js');
 const { ReportingService } = await import('../services/reportingService.js');
 const { AgriNexusAssist } = await import('../services/agrinexusAssist.js');
+const { inferCropCategory, resolveMandiDistance } = await import('../services/marketService.js');
 const { closeStore, getUserByEmail, getUserByPhone, updateUserApproval, updateUserAuthState, upsertOtpRecord, deleteOtpRecord } = await import('../store.js');
 const { resetRateLimits, generateOtp } = await import('../security.js');
 const { resetLocationCache } = await import('../routes/location.js');
@@ -1339,6 +1340,202 @@ test('Live Agmarknet market sync converts ₹/quintal to ₹/kg, preserves FPO o
     cleanupDbFiles(dbPath);
   }
 });
+
+test('Harvest categories, live_only market feed (no demo seed), category filter, and GPS Haversine distance work accurately', async () => {
+  // 1. All 22 harvest profiles across 6 categories are registered
+  for (const [cropName, expectedCat] of [
+    ['Tomato', 'Vegetables'],
+    ['Mango', 'Fruits'],
+    ['Wheat', 'Grains'],
+    ['Rice', 'Grains'],
+    ['Maize', 'Grains'],
+    ['Bajra', 'Grains'],
+    ['Chana', 'Pulses'],
+    ['Toor Dal', 'Pulses'],
+    ['Moong', 'Pulses'],
+    ['Masoor', 'Pulses'],
+    ['Soybean', 'Oilseeds'],
+    ['Mustard', 'Oilseeds'],
+    ['Groundnut', 'Oilseeds'],
+    ['Turmeric', 'Spices'],
+    ['Chilli', 'Spices'],
+    ['Coriander', 'Spices']
+  ]) {
+    assert.ok(DEFAULT_CROP_PROFILES[cropName], `Missing crop profile: ${cropName}`);
+    assert.equal(DEFAULT_CROP_PROFILES[cropName].category, expectedCat);
+  }
+
+  // 2. Agmarknet commodity alias category inference
+  assert.equal(inferCropCategory('Paddy(Dhan)(Common)'), 'Grains');
+  assert.equal(inferCropCategory('Bengal Gram(Gram)(Whole)'), 'Pulses');
+  assert.equal(inferCropCategory('Arhar (Tur/Red Gram)(Whole)'), 'Pulses');
+  assert.equal(inferCropCategory('Soyabean'), 'Oilseeds');
+  assert.equal(inferCropCategory('Turmeric'), 'Spices');
+  assert.equal(inferCropCategory('Tomato'), 'Vegetables');
+  assert.equal(inferCropCategory('Mango'), 'Fruits');
+
+  // 3. Distance honesty: invalid coords return null, Indore to Indore is ~0 km, Indore to Kolar is >1000 km
+  assert.equal(resolveMandiDistance('Indore APMC Mandi', 'Madhya Pradesh', null, null).distance_km, null);
+  const indoreSelf = resolveMandiDistance('Indore APMC Mandi', 'Madhya Pradesh', 22.7196, 75.8577);
+  assert.equal(indoreSelf.distance_is_live, true);
+  assert.equal(indoreSelf.distance_approx, false);
+  assert.equal(indoreSelf.distance_km, 0);
+  const indoreToKolar = resolveMandiDistance('Kolar APMC Mandi', 'Karnataka', 22.7196, 75.8577);
+  assert.ok(indoreToKolar.distance_km > 1000 && indoreToKolar.distance_km < 1200);
+
+  // 4. Integration: ?live_only=true excludes demo_seed, filters by category, and returns GPS distances
+  resetRateLimits();
+  const prevKey = process.env.DATA_GOV_API_KEY;
+  const prevDemoOtp = process.env.DEMO_OTP_DISPLAY_ENABLED;
+  process.env.DATA_GOV_API_KEY = 'test-data-gov-key';
+  process.env.DEMO_OTP_DISPLAY_ENABLED = 'true';
+
+  const dbPath = tempDbPath('agrinexus-live-categories');
+  const { server, baseUrl } = await startServer(dbPath);
+  const originalFetch = globalThis.fetch;
+
+  try {
+    const fpoOtp = await (
+      await originalFetch(`${baseUrl}/api/auth/request-otp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ phone: '9876543299' })
+      })
+    ).json();
+    const fpoAuth = await (
+      await originalFetch(`${baseUrl}/api/auth/login-otp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ phone: '9876543299', otp: fpoOtp.demo_otp })
+      })
+    ).json();
+    const authHeaders = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${fpoAuth.access_token}`
+    };
+
+    // Before syncing live, live_only=true returns zero rows (no Demo Feed!)
+    const emptyLive = await (
+      await originalFetch(`${baseUrl}/api/market/prices?live_only=true`, { headers: authHeaders })
+    ).json();
+    assert.equal(emptyLive.length, 0);
+
+    // Sync mixed Agmarknet records across Grains, Pulses, Oilseeds, Spices
+    globalThis.fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input?.url || '';
+      if (url.startsWith('https://api.data.gov.in/resource/')) {
+        return new Response(
+          JSON.stringify({
+            records: [
+              {
+                commodity: 'Wheat',
+                market: 'Indore',
+                state: 'Madhya Pradesh',
+                min_price: '2400',
+                max_price: '2800',
+                modal_price: '2600',
+                arrival_date: '30/12/2026'
+              },
+              {
+                commodity: 'Bengal Gram(Gram)(Whole)',
+                market: 'Kolar',
+                state: 'Karnataka',
+                min_price: '5800',
+                max_price: '6400',
+                modal_price: '6100',
+                arrival_date: '30/12/2026'
+              },
+              {
+                commodity: 'Soyabean',
+                market: 'Ujjain',
+                state: 'Madhya Pradesh',
+                min_price: '4200',
+                max_price: '4700',
+                modal_price: '4500',
+                arrival_date: '30/12/2026'
+              }
+            ]
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return originalFetch(input, init);
+    };
+
+    const syncRes = await originalFetch(`${baseUrl}/api/market/sync-live`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ limit: 100 })
+    });
+    assert.equal(syncRes.status, 200);
+
+    // Apply an FPO override on a seeded row (Kolar Tomato) to verify overrides stay visible in live_only
+    const allPrices = await (
+      await originalFetch(`${baseUrl}/api/market/prices`, { headers: authHeaders })
+    ).json();
+    const kolarTomato = allPrices.find((p) => p.crop === 'Tomato' && p.mandi === 'Kolar APMC Mandi');
+    assert.ok(kolarTomato);
+    const ovRes = await originalFetch(`${baseUrl}/api/market/override-price`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ market_price_id: kolarTomato.id, new_modal_price: 49 })
+    });
+    assert.equal(ovRes.status, 200);
+
+    // Query live_only=true WITH Indore GPS coordinates
+    const liveWithGps = await (
+      await originalFetch(`${baseUrl}/api/market/prices?live_only=true&lat=22.7196&lng=75.8577`, {
+        headers: authHeaders
+      })
+    ).json();
+    assert.equal(liveWithGps.length, 4); // 3 agmarknet_live + 1 admin_override
+    assert.ok(liveWithGps.every((p) => p.source_type !== 'demo_seed'));
+
+    const indoreWheat = liveWithGps.find((p) => p.crop === 'Wheat');
+    assert.ok(indoreWheat);
+    assert.equal(indoreWheat.category, 'Grains');
+    assert.equal(indoreWheat.distance_km, 0);
+    assert.equal(indoreWheat.distance_is_live, true);
+
+    const kolarChana = liveWithGps.find((p) => p.crop === 'Chana');
+    assert.ok(kolarChana);
+    assert.equal(kolarChana.category, 'Pulses');
+    assert.ok(kolarChana.distance_km > 1000);
+
+    // Query live_only=true WITHOUT GPS coordinates -> distance_km is null (never fake 0 km)
+    const liveNoGps = await (
+      await originalFetch(`${baseUrl}/api/market/prices?live_only=true`, { headers: authHeaders })
+    ).json();
+    assert.ok(liveNoGps.every((p) => p.distance_km === null && p.distance_is_live === false));
+
+    // Query category filter
+    const pulsesOnly = await (
+      await originalFetch(`${baseUrl}/api/market/prices?live_only=true&category=Pulses`, {
+        headers: authHeaders
+      })
+    ).json();
+    assert.equal(pulsesOnly.length, 1);
+    assert.equal(pulsesOnly[0].crop, 'Chana');
+
+    // Status exposes category breakdown
+    const status = await (
+      await originalFetch(`${baseUrl}/api/market/status`, { headers: authHeaders })
+    ).json();
+    assert.equal(status.categories.Grains, 1);
+    assert.equal(status.categories.Pulses, 1);
+    assert.equal(status.categories.Oilseeds, 1);
+    assert.equal(status.categories.Vegetables, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (prevKey === undefined) delete process.env.DATA_GOV_API_KEY;
+    else process.env.DATA_GOV_API_KEY = prevKey;
+    if (prevDemoOtp === undefined) delete process.env.DEMO_OTP_DISPLAY_ENABLED;
+    else process.env.DEMO_OTP_DISPLAY_ENABLED = prevDemoOtp;
+    await stopServer(server);
+    cleanupDbFiles(dbPath);
+  }
+});
+
 
 
 

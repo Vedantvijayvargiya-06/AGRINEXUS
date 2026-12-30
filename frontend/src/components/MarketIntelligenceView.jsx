@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { useLanguage } from '../context/LanguageContext';
 import { useAuth } from '../context/AuthContext';
 import { apiFetch } from '../utils/api';
+import { fetchCurrentLocation, isGeolocationSupported } from '../utils/location';
 import {
   TrendingUp,
   TrendingDown,
@@ -9,27 +10,64 @@ import {
   RefreshCw,
   Edit3,
   MapPin,
+  LocateFixed,
+  Loader2,
   CheckCircle2,
   AlertCircle,
   Search
 } from 'lucide-react';
 
-function getCropIcon(crop) {
+const MARKET_CATEGORIES = ['All', 'Vegetables', 'Fruits', 'Grains', 'Pulses', 'Oilseeds', 'Spices', 'Other'];
+
+const CATEGORY_BADGE_STYLES = {
+  Vegetables: 'bg-emerald-50 text-emerald-700 border-emerald-200',
+  Fruits: 'bg-orange-50 text-orange-700 border-orange-200',
+  Grains: 'bg-amber-50 text-amber-800 border-amber-200',
+  Pulses: 'bg-yellow-50 text-yellow-800 border-yellow-200',
+  Oilseeds: 'bg-lime-50 text-lime-800 border-lime-200',
+  Spices: 'bg-red-50 text-red-700 border-red-200',
+  Other: 'bg-slate-100 text-slate-600 border-slate-200'
+};
+
+function getCropIcon(crop, category) {
   switch (crop) {
     case 'Tomato': return '🍅';
     case 'Onion': return '🧅';
     case 'Potato': return '🥔';
+    case 'Cauliflower': return '🥦';
     case 'Mango': return '🥭';
     case 'Apple': return '🍎';
     case 'Banana': return '🍌';
-    case 'Cauliflower': return '🥦';
     case 'Guava': return '🍐';
-    default: return '🌱';
+    case 'Wheat': return '🌾';
+    case 'Rice': return '🍚';
+    case 'Maize': return '🌽';
+    case 'Bajra': return '🌾';
+    case 'Chana': return '🫘';
+    case 'Toor Dal': return '🥣';
+    case 'Moong': return '🫛';
+    case 'Masoor': return '🫘';
+    case 'Soybean': return '🫘';
+    case 'Mustard': return '🌼';
+    case 'Groundnut': return '🥜';
+    case 'Turmeric': return '🟡';
+    case 'Chilli': return '🌶️';
+    case 'Coriander': return '🌿';
+    default:
+      switch (category) {
+        case 'Vegetables': return '🥬';
+        case 'Fruits': return '🍎';
+        case 'Grains': return '🌾';
+        case 'Pulses': return '🫘';
+        case 'Oilseeds': return '🥜';
+        case 'Spices': return '🌶️';
+        default: return '🌱';
+      }
   }
 }
 
 export default function MarketIntelligenceView() {
-  const { t } = useLanguage();
+  const { lang, t } = useLanguage();
   const { currentUser } = useAuth();
   const isAdminOrFpo = currentUser?.role === 'admin' || currentUser?.role === 'fpo_admin';
 
@@ -37,6 +75,7 @@ export default function MarketIntelligenceView() {
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
   const [filterCrop, setFilterCrop] = useState('');
+  const [selectedCategory, setSelectedCategory] = useState('All');
   const [sortBy, setSortBy] = useState('price_desc');
   const [selectedForOverride, setSelectedForOverride] = useState(null);
   const [overrideValue, setOverrideValue] = useState('');
@@ -46,6 +85,9 @@ export default function MarketIntelligenceView() {
   const [marketStatus, setMarketStatus] = useState(null);
   const [syncingLive, setSyncingLive] = useState(false);
   const [syncBanner, setSyncBanner] = useState(null); // { type: 'success' | 'info' | 'error', text: string }
+  const [userCoords, setUserCoords] = useState(null); // { lat, lng, label }
+  const [locating, setLocating] = useState(false);
+  const [locationError, setLocationError] = useState('');
 
   const loadMarketStatus = async () => {
     try {
@@ -59,21 +101,58 @@ export default function MarketIntelligenceView() {
     }
   };
 
-  const loadPrices = async () => {
+  const loadPrices = async (coordsOverride = userCoords) => {
     setLoading(true);
     setLoadError('');
     try {
-      const res = await apiFetch('/api/market/prices');
+      const params = new URLSearchParams({ live_only: 'true' });
+      if (
+        coordsOverride &&
+        Number.isFinite(coordsOverride.lat) &&
+        Number.isFinite(coordsOverride.lng)
+      ) {
+        params.set('lat', String(coordsOverride.lat));
+        params.set('lng', String(coordsOverride.lng));
+      }
+      const res = await apiFetch(`/api/market/prices?${params.toString()}`);
       if (!res.ok) {
         const errData = await res.json().catch(() => ({}));
-        throw new Error(errData.detail || `Failed to load mandi prices (${res.status})`);
+        throw new Error(errData.detail || `Failed to load live mandi prices (${res.status})`);
       }
       const data = await res.json();
       setPrices(Array.isArray(data) ? data : []);
     } catch (err) {
-      setLoadError(err.message || 'Unable to load mandi price feeds.');
+      setLoadError(err.message || 'Unable to load live mandi price feeds.');
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleDetectLocation = async ({ silent = false } = {}) => {
+    if (!isGeolocationSupported()) {
+      if (!silent) {
+        setLocationError('Geolocation is not supported in this browser.');
+      }
+      return;
+    }
+    setLocating(true);
+    if (!silent) setLocationError('');
+    try {
+      const detected = await fetchCurrentLocation({ lang });
+      const coords = {
+        lat: detected.lat,
+        lng: detected.lng,
+        label: detected.label || detected.locality
+      };
+      setUserCoords(coords);
+      setLocationError('');
+      await loadPrices(coords);
+    } catch (err) {
+      if (!silent) {
+        setLocationError(err?.message || 'Unable to detect your GPS location.');
+      }
+    } finally {
+      setLocating(false);
     }
   };
 
@@ -85,7 +164,7 @@ export default function MarketIntelligenceView() {
       const res = await apiFetch('/api/market/sync-live', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({})
+        body: JSON.stringify({ limit: 100 })
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
@@ -99,7 +178,7 @@ export default function MarketIntelligenceView() {
         type: 'success',
         text: data.message || `Synced ${data.synced_count || 0} live mandi prices.`
       });
-      await Promise.all([loadPrices(), loadMarketStatus()]);
+      await Promise.all([loadPrices(userCoords), loadMarketStatus()]);
     } catch (err) {
       setSyncBanner({
         type: 'error',
@@ -111,8 +190,20 @@ export default function MarketIntelligenceView() {
   };
 
   useEffect(() => {
-    loadPrices();
+    loadPrices(null);
     loadMarketStatus();
+    if (typeof navigator !== 'undefined' && navigator.permissions?.query) {
+      navigator.permissions
+        .query({ name: 'geolocation' })
+        .then((status) => {
+          if (status.state === 'granted') {
+            handleDetectLocation({ silent: true });
+          }
+        })
+        .catch(() => {
+          // Permissions API not supported — user can click My Location button
+        });
+    }
   }, []);
 
   const handleOverrideSubmit = async (e) => {
@@ -157,12 +248,24 @@ export default function MarketIntelligenceView() {
     }
   };
 
+  const categoryCounts = MARKET_CATEGORIES.reduce((acc, cat) => {
+    acc[cat] =
+      cat === 'All'
+        ? prices.length
+        : prices.filter((p) => (p.category || 'Other') === cat).length;
+    return acc;
+  }, {});
+
   const filtered = prices
     .filter((p) => {
+      if (selectedCategory !== 'All' && (p.category || 'Other') !== selectedCategory) {
+        return false;
+      }
       if (!filterCrop) return true;
       const q = filterCrop.toLowerCase();
       return (
         p.crop.toLowerCase().includes(q) ||
+        (p.category || '').toLowerCase().includes(q) ||
         p.mandi.toLowerCase().includes(q) ||
         p.state.toLowerCase().includes(q)
       );
@@ -172,8 +275,12 @@ export default function MarketIntelligenceView() {
       switch (sortBy) {
         case 'price_asc':
           return a.modal_price_per_kg - b.modal_price_per_kg;
-        case 'distance_asc':
-          return a.distance_km - b.distance_km;
+        case 'distance_asc': {
+          const da = a.distance_is_live && a.distance_km !== null ? a.distance_km : Number.POSITIVE_INFINITY;
+          const db = b.distance_is_live && b.distance_km !== null ? b.distance_km : Number.POSITIVE_INFINITY;
+          if (da !== db) return da - db;
+          return b.modal_price_per_kg - a.modal_price_per_kg;
+        }
         case 'arrivals_desc':
           return b.arrivals_tonnes - a.arrivals_tonnes;
         case 'price_desc':
@@ -181,6 +288,23 @@ export default function MarketIntelligenceView() {
           return b.modal_price_per_kg - a.modal_price_per_kg;
       }
     });
+
+  const renderDistanceLabel = (p) => {
+    if (p.distance_is_live && p.distance_km !== null && p.distance_km !== undefined) {
+      return `${p.distance_approx ? '~' : ''}${p.distance_km} km from you`;
+    }
+    return 'Enable GPS for distance';
+  };
+
+  const renderCategoryBadge = (category) => {
+    const label = category || 'Other';
+    const cls = CATEGORY_BADGE_STYLES[label] || CATEGORY_BADGE_STYLES.Other;
+    return (
+      <span className={`px-1.5 py-0.5 rounded border text-[9px] font-bold shrink-0 ${cls}`}>
+        {label}
+      </span>
+    );
+  };
 
   const getTrendBadge = (trend, changePct) => {
     if (trend === 'rising') {
@@ -207,23 +331,17 @@ export default function MarketIntelligenceView() {
   };
 
   const renderSourceBadge = (p) => {
-    if (p.source_type === 'agmarknet_live') {
+    const isOverride = p.source_type === 'admin_override' || p.is_manual_override;
+    if (isOverride) {
       return (
-        <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-emerald-100 text-emerald-800">
-          Live Agmarknet
+        <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-amber-100 text-amber-800">
+          FPO Override
         </span>
       );
     }
-    const isOverride = p.source_type === 'admin_override' || p.is_manual_override;
     return (
-      <span
-        className={`px-1.5 py-0.5 rounded text-[9px] font-bold ${
-          isOverride
-            ? 'bg-amber-100 text-amber-800'
-            : 'bg-slate-100 text-slate-600'
-        }`}
-      >
-        {isOverride ? 'FPO Override' : 'Demo Feed'}
+      <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-emerald-100 text-emerald-800">
+        Live Agmarknet
       </span>
     );
   };
@@ -265,6 +383,20 @@ export default function MarketIntelligenceView() {
             </select>
             <button
               type="button"
+              onClick={() => handleDetectLocation({ silent: false })}
+              disabled={locating}
+              className="px-3 py-2 sm:py-1.5 bg-white/15 hover:bg-white/25 disabled:opacity-60 rounded-xl text-white text-xs font-bold inline-flex items-center space-x-1.5 shrink-0 transition-colors"
+              title="Use my GPS location to compute mandi distances"
+            >
+              {locating ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <LocateFixed className="w-3.5 h-3.5 text-emerald-300" />
+              )}
+              <span>{locating ? 'Locating...' : userCoords ? 'Update GPS' : 'My Location'}</span>
+            </button>
+            <button
+              type="button"
               onClick={handleSyncLive}
               disabled={syncingLive}
               className="px-3 py-2 sm:py-1.5 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 rounded-xl text-white text-xs font-bold inline-flex items-center space-x-1.5 shrink-0 transition-colors"
@@ -276,40 +408,92 @@ export default function MarketIntelligenceView() {
             <button
               type="button"
               onClick={() => {
-                loadPrices();
+                loadPrices(userCoords);
                 loadMarketStatus();
               }}
               className="p-2 bg-white/10 hover:bg-white/20 rounded-xl text-white transition-colors shrink-0"
-              title="Refresh Feeds"
-              aria-label="Refresh Feeds"
+              title="Refresh Live Feeds"
+              aria-label="Refresh Live Feeds"
             >
               <RefreshCw className="w-4 h-4" />
             </button>
           </div>
         </div>
 
-        {marketStatus && (
+        {(marketStatus || userCoords) && (
           <div className="mt-3 pt-3 border-t border-white/10 flex flex-wrap items-center gap-2 text-[11px] text-slate-200">
-            <span className="font-semibold">
-              Source: {marketStatus.provider}
-            </span>
-            <span className="px-2 py-0.5 rounded bg-white/10 text-emerald-300 font-bold">
-              Live: {marketStatus.live_count}
-            </span>
-            <span className="px-2 py-0.5 rounded bg-white/10 text-amber-300 font-bold">
-              FPO Override: {marketStatus.override_count}
-            </span>
-            <span className="px-2 py-0.5 rounded bg-white/10 text-slate-300 font-semibold">
-              Demo Feed: {marketStatus.demo_count}
-            </span>
-            {marketStatus.last_live_sync && (
-              <span className="text-slate-300">
-                Last sync: {new Date(marketStatus.last_live_sync).toLocaleString()}
+            {marketStatus && (
+              <>
+                <span className="font-semibold">
+                  Source: {marketStatus.provider}
+                </span>
+                <span className="px-2 py-0.5 rounded bg-white/10 text-emerald-300 font-bold">
+                  Live: {marketStatus.live_count}
+                </span>
+                <span className="px-2 py-0.5 rounded bg-white/10 text-amber-300 font-bold">
+                  FPO Override: {marketStatus.override_count}
+                </span>
+                {marketStatus.last_live_sync && (
+                  <span className="text-slate-300">
+                    Last sync: {new Date(marketStatus.last_live_sync).toLocaleString()}
+                  </span>
+                )}
+              </>
+            )}
+            {userCoords && (
+              <span className="px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-200 font-semibold inline-flex items-center gap-1">
+                <MapPin className="w-3 h-3" />
+                <span>Your Location: {userCoords.label}</span>
               </span>
             )}
           </div>
         )}
       </div>
+
+      {/* Category Distribution Bar */}
+      <div className="flex flex-wrap items-center gap-2">
+        {MARKET_CATEGORIES.map((cat) => {
+          const isActive = selectedCategory === cat;
+          const count = categoryCounts[cat] || 0;
+          return (
+            <button
+              key={cat}
+              type="button"
+              onClick={() => setSelectedCategory(cat)}
+              className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition-all inline-flex items-center gap-1.5 ${
+                isActive
+                  ? 'bg-emerald-600 text-white border-emerald-600 shadow-sm'
+                  : 'bg-white text-slate-700 border-slate-200 hover:border-emerald-300 hover:bg-emerald-50/50'
+              }`}
+            >
+              <span>{cat}</span>
+              <span
+                className={`px-1.5 py-0.5 rounded-md text-[10px] font-black ${
+                  isActive ? 'bg-white/20 text-white' : 'bg-slate-100 text-slate-600'
+                }`}
+              >
+                {count}
+              </span>
+            </button>
+          );
+        })}
+      </div>
+
+      {locationError && (
+        <div className="p-3 bg-amber-50 border border-amber-200 text-amber-900 rounded-2xl flex items-center justify-between gap-2 text-xs">
+          <div className="flex items-center space-x-2">
+            <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
+            <span className="font-semibold">{locationError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setLocationError('')}
+            className="text-[11px] font-bold underline shrink-0"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {syncBanner && (
         <div
@@ -429,10 +613,20 @@ export default function MarketIntelligenceView() {
           <div className="md:col-span-2 bg-white rounded-2xl border border-slate-200 p-8 text-center text-slate-400 text-xs">
             Loading daily mandi price feeds...
           </div>
+        ) : prices.length === 0 ? (
+          <div className="md:col-span-2 bg-white rounded-2xl border border-slate-200 p-8 text-center text-slate-600 text-xs space-y-2">
+            <AlertCircle className="w-6 h-6 mx-auto text-amber-500" />
+            <p className="font-bold text-slate-800">No Live Mandi Prices Synced Yet</p>
+            <p className="max-w-md mx-auto text-slate-500">
+              Demo feed has been removed so only original Agmarknet (data.gov.in) live prices and FPO overrides appear here. Ensure <code className="font-mono bg-slate-100 px-1 rounded">DATA_GOV_API_KEY</code> is configured on the server, then click <strong>Sync Live</strong>.
+            </p>
+          </div>
         ) : filtered.length === 0 ? (
           <div className="md:col-span-2 bg-white rounded-2xl border border-slate-200 p-8 text-center text-slate-500 text-xs space-y-2">
             <Search className="w-6 h-6 mx-auto text-slate-400" />
-            <p className="font-semibold">No mandi feeds match &ldquo;{filterCrop}&rdquo;.</p>
+            <p className="font-semibold">
+              No live mandi feeds match {selectedCategory !== 'All' ? `category "${selectedCategory}"` : ''}{filterCrop ? ` and "${filterCrop}"` : ''}.
+            </p>
           </div>
         ) : (
           filtered.map((p) => (
@@ -442,15 +636,19 @@ export default function MarketIntelligenceView() {
             >
               <div className="flex items-start justify-between gap-2">
                 <div className="min-w-0">
-                  <div className="flex items-center space-x-2">
-                    <span className="text-lg shrink-0">{getCropIcon(p.crop)}</span>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-lg shrink-0">{getCropIcon(p.crop, p.category)}</span>
                     <h3 className="font-bold text-slate-900 text-sm truncate">{p.crop}</h3>
+                    {renderCategoryBadge(p.category)}
                   </div>
                   <p className="text-xs text-slate-600 flex items-start space-x-1 mt-1">
                     <MapPin className="w-3.5 h-3.5 text-slate-400 shrink-0 mt-0.5" />
                     <span className="break-words">
-                      {p.mandi} • {p.state} ({p.distance_km} km)
+                      {p.mandi} • {p.state}
                     </span>
+                  </p>
+                  <p className={`text-[11px] font-semibold mt-0.5 ${p.distance_is_live ? 'text-emerald-700' : 'text-slate-400'}`}>
+                    {renderDistanceLabel(p)}
                   </p>
                 </div>
                 <div className="shrink-0">{getTrendBadge(p.trend, p.price_change_pct)}</div>
@@ -527,10 +725,19 @@ export default function MarketIntelligenceView() {
                     Loading daily mandi price feeds...
                   </td>
                 </tr>
+              ) : prices.length === 0 ? (
+                <tr>
+                  <td colSpan={isAdminOrFpo ? 7 : 6} className="p-10 text-center text-slate-600 space-y-2">
+                    <p className="font-bold text-slate-800 text-sm">No Live Mandi Prices Synced Yet</p>
+                    <p className="text-xs text-slate-500 max-w-lg mx-auto">
+                      Demo feed has been removed so only original Agmarknet (data.gov.in) live prices and FPO overrides appear here. Ensure <code className="font-mono bg-slate-100 px-1 rounded">DATA_GOV_API_KEY</code> is configured on the server, then click <strong>Sync Live</strong>.
+                    </p>
+                  </td>
+                </tr>
               ) : filtered.length === 0 ? (
                 <tr>
                   <td colSpan={isAdminOrFpo ? 7 : 6} className="p-8 text-center text-slate-500">
-                    No mandi feeds match &ldquo;{filterCrop}&rdquo;.
+                    No live mandi feeds match {selectedCategory !== 'All' ? `category "${selectedCategory}"` : ''}{filterCrop ? ` and "${filterCrop}"` : ''}.
                   </td>
                 </tr>
               ) : (
@@ -538,8 +745,9 @@ export default function MarketIntelligenceView() {
                   <tr key={p.id} className="hover:bg-slate-50/80 transition-colors">
                     <td className="p-3 lg:p-4 font-bold text-slate-900 whitespace-nowrap">
                       <div className="flex items-center space-x-2">
-                        <span>{getCropIcon(p.crop)}</span>
+                        <span>{getCropIcon(p.crop, p.category)}</span>
                         <span>{p.crop}</span>
+                        {renderCategoryBadge(p.category)}
                       </div>
                     </td>
                     <td className="p-3 lg:p-4 text-slate-700">
@@ -547,8 +755,11 @@ export default function MarketIntelligenceView() {
                         <MapPin className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                         <span>{p.mandi}</span>
                       </div>
-                      <span className="text-[10px] text-slate-400 block">
-                        {p.state} ({p.distance_km} km)
+                      <span className="text-[10px] text-slate-500 block">
+                        {p.state} •{' '}
+                        <strong className={p.distance_is_live ? 'text-emerald-700' : 'text-slate-400 font-normal'}>
+                          {renderDistanceLabel(p)}
+                        </strong>
                       </span>
                     </td>
                     <td className="p-3 lg:p-4 font-black text-slate-900 text-sm lg:text-base whitespace-nowrap">

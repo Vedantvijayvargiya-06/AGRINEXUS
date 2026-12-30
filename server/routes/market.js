@@ -13,8 +13,11 @@ import { DecayEngine } from '../services/decayEngine.js';
 import { DecisionEngine } from '../services/decisionEngine.js';
 import {
   MarketService,
+  HARVEST_CATEGORIES,
   getLiveMarketConfig,
-  fetchAgmarknetLivePrices
+  fetchAgmarknetLivePrices,
+  inferCropCategory,
+  resolveMandiDistance
 } from '../services/marketService.js';
 import { requireAuth, requireRole, checkRateLimit, HttpError } from '../security.js';
 
@@ -22,15 +25,50 @@ const router = Router();
 
 router.get('/prices', requireAuth, (req, res) => {
   const crop = req.query.crop || null;
-  const prices = listMarketPrices(crop);
+  const categoryFilter =
+    typeof req.query.category === 'string' && req.query.category.trim().toLowerCase() !== 'all'
+      ? req.query.category.trim().toLowerCase()
+      : null;
+  const liveOnly = req.query.live_only === 'true' || req.query.live_only === '1';
 
-  res.json(
-    prices.map((p) => ({
+  const hasCoords =
+    req.query.lat !== undefined &&
+    req.query.lng !== undefined &&
+    String(req.query.lat).trim() !== '' &&
+    String(req.query.lng).trim() !== '' &&
+    Number.isFinite(Number(req.query.lat)) &&
+    Number.isFinite(Number(req.query.lng));
+  const userLat = hasCoords ? Number(req.query.lat) : null;
+  const userLng = hasCoords ? Number(req.query.lng) : null;
+
+  let prices = listMarketPrices(crop);
+
+  if (liveOnly) {
+    prices = prices.filter(
+      (p) =>
+        p.source_type === 'agmarknet_live' ||
+        p.source_type === 'admin_override' ||
+        Boolean(p.is_manual_override)
+    );
+  }
+
+  let mapped = prices.map((p) => {
+    const category = inferCropCategory(p.crop);
+    const dist = hasCoords
+      ? resolveMandiDistance(p.mandi, p.state, userLat, userLng)
+      : liveOnly
+      ? { distance_km: null, distance_approx: false, distance_is_live: false }
+      : { distance_km: p.distance_km, distance_approx: false, distance_is_live: false };
+
+    return {
       id: p.id,
       crop: p.crop,
+      category,
       mandi: p.mandi,
       state: p.state,
-      distance_km: p.distance_km,
+      distance_km: dist.distance_km,
+      distance_approx: dist.distance_approx,
+      distance_is_live: dist.distance_is_live,
       modal_price_per_kg: p.modal_price_per_kg,
       min_price_per_kg: p.min_price_per_kg,
       max_price_per_kg: p.max_price_per_kg,
@@ -41,8 +79,14 @@ router.get('/prices', requireAuth, (req, res) => {
       is_manual_override: p.is_manual_override,
       source_type: p.source_type,
       fetched_at: new Date(p.fetched_at).toISOString()
-    }))
-  );
+    };
+  });
+
+  if (categoryFilter) {
+    mapped = mapped.filter((p) => p.category.toLowerCase() === categoryFilter);
+  }
+
+  res.json(mapped);
 });
 
 router.get('/status', requireAuth, (req, res) => {
@@ -52,14 +96,19 @@ router.get('/status', requireAuth, (req, res) => {
   let overrideCount = 0;
   let demoCount = 0;
   let lastLiveSync = null;
+  const categories = Object.fromEntries(HARVEST_CATEGORIES.map((c) => [c, 0]));
 
   for (const p of prices) {
     if (p.source_type === 'agmarknet_live') {
       liveCount += 1;
+      const cat = inferCropCategory(p.crop);
+      categories[cat] = (categories[cat] || 0) + 1;
       const iso = new Date(p.fetched_at).toISOString();
       if (!lastLiveSync || iso > lastLiveSync) lastLiveSync = iso;
     } else if (p.source_type === 'admin_override' || p.is_manual_override) {
       overrideCount += 1;
+      const cat = inferCropCategory(p.crop);
+      categories[cat] = (categories[cat] || 0) + 1;
     } else {
       demoCount += 1;
     }
@@ -71,6 +120,8 @@ router.get('/status', requireAuth, (req, res) => {
     live_count: liveCount,
     override_count: overrideCount,
     demo_count: demoCount,
+    categories,
+    supported_categories: HARVEST_CATEGORIES,
     last_live_sync: lastLiveSync
   });
 });
@@ -90,7 +141,7 @@ router.post('/sync-live', requireAuth, async (req, res, next) => {
 
     const crop = typeof req.body?.crop === 'string' ? req.body.crop.trim().slice(0, 60) : '';
     const state = typeof req.body?.state === 'string' ? req.body.state.trim().slice(0, 60) : '';
-    const limit = Number(req.body?.limit) || 50;
+    const limit = Number(req.body?.limit) || 100;
 
     let liveEntries;
     try {
