@@ -3,7 +3,7 @@ import path from 'path';
 import crypto from 'crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { Pool } from 'pg';
-import { ADMIN_BOOTSTRAP_PASSWORD, DATABASE_PATH, DATABASE_URL } from './config.js';
+import { ADMIN_BOOTSTRAP_PASSWORD, DATABASE_PATH, DATABASE_URL, IS_PRODUCTION } from './config.js';
 import { DEFAULT_CROP_PROFILES, DecayEngine } from './services/decayEngine.js';
 import { DecisionEngine } from './services/decisionEngine.js';
 import { ClusterOptimizer } from './services/clusterOptimizer.js';
@@ -1100,17 +1100,37 @@ export async function initStore(customPath = null) {
 
   // Use PostgreSQL whenever DATABASE_URL is configured and tests did not pass an explicit SQLite path
   if (!customPath && DATABASE_URL) {
-    activeEngine = 'postgresql';
-    activeDbPath = 'postgresql://cloud-managed';
-    pgPool = new Pool({
-      connectionString: DATABASE_URL,
-      ssl: shouldUsePgSsl(DATABASE_URL) ? { rejectUnauthorized: false } : false,
-      max: 10,
-      idleTimeoutMillis: 30000
-    });
-    await applySchemaMigrations();
-    await seedInitialData();
-    return { engine: 'postgresql' };
+    try {
+      activeEngine = 'postgresql';
+      activeDbPath = 'postgresql://cloud-managed';
+      pgPool = new Pool({
+        connectionString: DATABASE_URL,
+        ssl: shouldUsePgSsl(DATABASE_URL) ? { rejectUnauthorized: false } : false,
+        max: 10,
+        idleTimeoutMillis: 30000,
+        connectionTimeoutMillis: 8000
+      });
+      await applySchemaMigrations();
+      await seedInitialData();
+      return { engine: 'postgresql' };
+    } catch (pgErr) {
+      const isLocalProxyTarget = /127\.0\.0\.1|localhost/i.test(DATABASE_URL);
+      if (pgPool) {
+        try {
+          await pgPool.end();
+        } catch {
+          // Ignore pool teardown error
+        }
+        pgPool = null;
+      }
+      if (IS_PRODUCTION && !isLocalProxyTarget) {
+        throw pgErr;
+      }
+      console.warn(
+        '[AgriNexus DB] PostgreSQL unavailable in local/preview runtime; falling back to persistent SQLite:',
+        pgErr?.code || pgErr?.message || 'connection error'
+      );
+    }
   }
 
   activeEngine = 'sqlite';
